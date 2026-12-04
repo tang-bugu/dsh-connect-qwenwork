@@ -268,6 +268,77 @@ await test('the bridge binds to loopback only', async () => {
   })
 })
 
+await test('a session-title request is answered locally and never reaches the upstream', async () => {
+  // 实测：DSH 开新会话先让模型起标题，route 是 provider: qwenwork，
+  // 于是每次新开会话都在上游白烧一个会话。桥必须就地答掉。
+  let upstreamCalls = 0
+  const bridge = await startBridge({
+    log: () => {},
+    resolveInventory: () => FALLBACK_MODELS,
+    resolveInventorySync: () => FALLBACK_MODELS,
+    stream: async function* () {
+      upstreamCalls += 1
+      yield { type: 'text', text: 'should not happen' }
+    },
+  })
+  try {
+    const response = await post(bridge, {
+      model: 'qwen3.8-max',
+      messages: [
+        { role: 'system', content: 'Create a concise title for an AI coding-assistant session from the supplied human messages.\nReturn only the title on one line.' },
+        {
+          role: 'user',
+          source: { kind: 'dsh-session-title-llm' },
+          content: [{ type: 'text', text: 'Generate the session title from this JSON array of human messages:\n[{"seq":10,"text":"你是谁"}]' }],
+        },
+      ],
+    })
+    assert.equal(response.status, 200)
+    const body = await response.json()
+    assert.equal(body.choices[0].message.content, '你是谁')
+    assert.equal(upstreamCalls, 0, 'the title request must not open an upstream session')
+  } finally {
+    await bridge.close()
+  }
+})
+
+await test('a streamed session-title request still ends with [DONE]', async () => {
+  // DSH 起标题时用的是流式：只答非流式会让它卡在等 SSE 上。
+  let upstreamCalls = 0
+  const bridge = await startBridge({
+    log: () => {},
+    resolveInventory: () => FALLBACK_MODELS,
+    resolveInventorySync: () => FALLBACK_MODELS,
+    stream: async function* () {
+      upstreamCalls += 1
+      yield { type: 'text', text: 'should not happen' }
+    },
+  })
+  try {
+    const response = await post(bridge, {
+      model: 'qwen3.8-max',
+      stream: true,
+      messages: [
+        { role: 'system', content: 'Create a concise title for an AI coding-assistant session from the supplied human messages.' },
+        {
+          role: 'user',
+          source: { kind: 'dsh-session-title-llm' },
+          content: 'Generate the session title from this JSON array of human messages:\n[{"seq":10,"text":"你是谁"}]',
+        },
+      ],
+    })
+    assert.equal(response.status, 200)
+    assert.match(response.headers.get('content-type') ?? '', /text\/event-stream/)
+    const text = await response.text()
+    assert.match(text, /"role":"assistant"/)
+    assert.match(text, /你是谁/)
+    assert.match(text, /\[DONE\]/)
+    assert.equal(upstreamCalls, 0)
+  } finally {
+    await bridge.close()
+  }
+})
+
 /* ------------------------------------------------------------------ */
 
 process.stdout.write(`${results.join('\n')}\n\n`)
