@@ -56,12 +56,75 @@ idle"会把回复截断成空。判据必须是「**见过 `running` 或正文�
 消息字节数算——同一轮探测的载荷是几万个重复字符，permessage-deflate 能压到
 几百字节，照样被拒，所以**压缩救不了**。
 
+**真正卡住的不是文本长度，是 JSON 转义之后的帧长度。** 2026-12-04 用逐级加长
+的帧扫了一遍：32604 字节的帧发得出去，34012 字节的帧 660 ms 后被 `close(1009)`
+打掉。也就是说上游数的不是「文本有几个字节」，而是整帧序列化后的字节数，中文
+一个字符转义后仍是 3 字节，但换行、引号、反斜杠会翻倍。所以预算按**线上字节**
+算，三个常量彼此咬合：
+
+| 常量 | 值 | 含义 |
+|---|---|---|
+| `MAX_FRAME_BYTES` | 32000 | 从实测能发出的最大帧反推的安全线（32604 成功、34012 失败，取整数留余量） |
+| `PROMPT_FRAME_OVERHEAD_BYTES` | 178 | 空 `new_prompt` 信封本身的字节数 |
+| `MAX_PROMPT_BYTES` | 31822 | 两者相减，纯文本能占的上限 |
+
+`jsonBytesOf()` / `truncateToJsonBytes()` / `tailToJsonBytes()` 按码点累加线上
+字节：双引号与反斜杠记 2，`\n` `\r` `\t` `\b` `\f` 记 2，其余控制字符记 6，
+非 ASCII 交给 `Buffer.byteLength`。当初有个隐蔽 bug：段落分隔符按 2 字节算，
+而两个换行转义后其实是 4 字节，于是「攒满预算」渲染出来反而顶破上限——现在
+`const SEP = jsonBytesOf('\n\n')` 得 4。
+
 DSH 每轮都把整段对话发过来，而这个插件必须把它压成**一条** `new_prompt`，于是
 对话一长就会撞上限。处理办法在 `messagesToPrompt(messages, { maxBytes })`：
-超预算时保住系统提示与最新的消息，从最老的一侧开始整条丢弃，并在正文里留下
-`[上游单条消息上限 32 KB：已省略较早的 N 条消息…]` 的标记；最新那条如果自己
-就超了，则保留头尾各一段（结论常在尾部）。`acp.js` 发送前还有一道
+保住系统提示与最新消息，从最老的一侧开始整条丢弃，并在正文里插入
+`[上下文过长，较早的内容已省略]`（`PROMPT_TRUNCATION_NOTE`）。最新的那条如果
+自己就超了，则按**头 60% + 尾 40%** 截断并加省略号——结论常在尾部，但开头
+往往带着用户在问什么，两边都要留。`acp.js` 发送前还有一道
 `fitPromptForUpstream()` 兜底，保证不会把 1009 变成用户看到的错误。
+
+---
+
+## 只把用户的话发给上游
+
+早期版本把 DSH 的 `system` 消息**整段**拼进 prompt。上游看到的是一份
+「工具类型定义 + 状态栏规则 + 上下文压缩说明」的说明书，于是第一句话就问
+「你是不是粘错了东西？」——它不是答错，而是把脚手架当成了用户的话。实测更糟：
+一份 31569 字节的 prompt 里，「说一下你对我的认识」这句用户原话**一个字节都没
+进去**，全被脚手架挤掉了。而预算紧张时 `pinned` 恰好优先保留 `system`——
+最该裁的那一段最抗裁。
+
+所以发出去之前要做三层清扫：
+
+1. **注入回合整条丢弃。** DSH 会把批处理指引、技能目录、时间上下文、模型切换
+   通告、压缩检查点这些内容**当成 `user` 消息**塞进来（实测一条技能目录就有
+   22 KB）。它们不是用户说的话，`isInjectedTurnText()` 按开头特征识别后整条跳过。
+2. **system 段级过滤。** `sanitizeSystemText()` 按空行切段，命中 `SCAFFOLDING_PATTERNS`
+   （`ops_*`、`run_code`、`interface ToolArgsMap`、`app.asar`、`状态栏`、`billion-context`
+   等）的段整段删掉。
+3. **行级过滤。** 工具文档是成段贴的，但每段第一句离特征词隔着好几行，段级正则
+   打不到——而这些碎句恰恰最伤人（`You are a coding agent powered by the … model.`、
+   `On Windows, workdir accepts D:/repo`、`The host session sandbox remains authoritative`…）。
+   存活的段再逐行过一遍 `SCAFFOLDING_LINE_PATTERNS` 与 `SCAFFOLDING_RULE_LINE_PATTERNS`。
+
+全被剥空时替换成 `DEFAULT_SYSTEM_PREAMBLE`（一句中性中文），而不是空串——
+「没有 system」和「system 是空的」在上游是两件事。剥完仍超 `SYSTEM_PROMPT_BUDGET_BYTES`
+（3000 字节）就截断加省略号。
+
+**刻意不做的**：不删 markdown 标题与代码围栏。曾经加过一条 `^\s*#{1,6}\s` 的规则，
+它会连用户自己 `AGENTS.md` 里的标题一起吞掉——那是真实指令，不是脚手架。宁可漏
+一点，也不能把用户的规矩删了。同理，真剥掉了多少字节会写进日志
+（`stripped N bytes of harness scaffolding from system prompt (kept M)`）：
+过滤过头时模型答非所问，而 prompt 本身看起来完全正常，没有这条日志根本查不出来。
+
+### 顺带：会话标题在桥里就地答掉
+
+DSH 每开一个新会话都会发一次「给这段对话起个标题」的请求，走的是同一个
+provider。以前它被当成普通对话，于是**每开一个新会话就白烧一个上游会话**，
+用户侧看到的就是「只问了一句，怎么多出两三个会话」。
+
+现在 `detectSessionTitleRequest()` 认得这个请求（`dsh-session-title-llm` 来源 +
+固定的 system 首句），`writeLocalCompletion()` 直接从第一条人类消息里裁一个
+标题就地返回——流式与非流式两种形态都覆盖，**不碰上游**。
 
 ---
 
@@ -229,18 +292,39 @@ npx dsh-connect-qwenwork status        # 只读，不联网
 
 ## 模型目录
 
-千问办公的模型选择器提供四个**档位**（[官方文档](https://docs.qwenwork.cn/features/model-selection)）：
-高级 / 基础 / 经济 / Qwen3.8-Max。文档明确说模型列表会持续更新、旧模型会被替换，
-所以上游真正接受的 id 无法从文档静态推出。
+上游**没有**「列出模型」的 REST 端点：`/api/chat-models`、`/api/models`、
+`/api/v1/models`、`/api/chat/config` 等八个路径全 404。真正的清单藏在**建会话
+接口的报错里**——`POST /api/chat-sessions` 传一个非法 `mode` 会回：
 
-因此：
+```
+422 {"code":"MODE_UNAVAILABLE","detail":{"allowed":[...15 个 mode...]}}
+```
 
-- 目录里每个模型带 `source` 字段，标明来自 `documented-tier` 还是上游实测；
-- 拿不到上游目录时**保留**这四个档位作为回落，而不是给空列表；
-- 绝不编造看起来像真模型 id 的字符串——那会让用户选到一个永远失败的模型。
+这个探测**不留残留会话**（前后会话数不变），所以 `refreshCatalog()` 直接用它，
+`fetchModeCatalog()` 负责发那一次故意失败的建会话请求。2026-12-04 实测 435 ms
+返回 15 个 mode，顺序与上游一致：
 
-（建会话时上游回的 `extra_data.mode` 实测是 `"flash"`，模型档位由上游自己
-按账号与套餐决定，`new_prompt` 不接受逐轮指定模型。）
+`flash` / `pro` / `qwen4-max` / `qwen3.8-max-preview` / `qwen3.8-flash` / `minimax-m4` /
+`step-5` / `glm-5.4` / `ling-3.1-flash` / `deepseek-flash` / `deepseek-v4-pro` /
+`glm-5.3` / `glm-5.3-flash` / `kimi-k3.1-pro` / `minimax-m3.1-flash`。
+
+要点：
+
+- 叫 `mode` 不叫 `model`——上游会话对象里这个字段落在 `extra_data.mode`，
+  传 `{"model":…}` / `{"model_id":…}` / `{"extra_data":{"mode":…}}` 都会被
+  **忽略**且仍返回 201（默认 `flash`），只有顶层 `mode` 生效；
+- **必须保持上游顺序**：`defaultModelId()` 取第一项，而这个顺序是上游自己的
+  推荐顺序（`flash` 打头）；
+- 未知 mode 也保留（它可能正是上游刚上线的模型，滤掉等于让用户看不到），规格
+  用保守默认值，只影响 DSH 侧的预算估算；
+- 联通时用上游的 `allowed` 覆盖 `FALLBACK_MODELS`；拿不到目录时回落这份 15 档
+  静态清单，而不是给空列表；
+- 每档带 `source: 'upstream-mode'`，标明来自上游实测而不是文档推断；上下文窗口
+  与 maxTokens 上游不返回，按各家常见规格保守填。
+
+选中哪个档位，就**真的**用哪个档位建会话：`index.js` 里 `stream` 把 DSH 传来的
+`modelId` 透传成 `client.prompt(prompt, { mode: modelId, signal })`。早期这里把
+`modelId` 丢掉了，于是选什么都跑 `flash`。
 
 ---
 
@@ -260,11 +344,13 @@ npx dsh-connect-qwenwork status        # 只读，不联网
 
 - **每条 DSH 请求开一个新的上游会话。** 复用会话会把 DSH 已经组装好的上下文
   重复跑一遍（上游会话是有状态的 agent 会话），等于重复计费；代价是上游侧
-  会留下较多短会话。
+  会留下较多短会话。会话级的标题生成请求是个例外：它在桥里就地答掉，不建会话。
 - **只发送文本。** 图片与文件标注为 `[image omitted: …]` 占位符而不是静默丢弃，
   但也不会上传。
-- **`new_prompt` 不接受逐轮指定模型。** 模型档位由账号/套餐决定；插件目录里的
-  四个档位只作为 DSH 模型选择器的可选项。
+- **模型档位在建会话时确定**，`new_prompt` 本身不接受逐轮切换；所以换模型等于
+  换一个新会话（与上一条同源）。
+- **并发对话靠排队。** 同一张 WS 上并行跑多个会话会被上游关掉连接，因此建会话
+  这一步用 promise 链串行，整轮对话也串行；代价是并发请求的延迟叠加，而不是失败。
 - **空回合由超时兜底。** 上游若只回一条 `idle` 而没有正文，本轮要等到 idle
   超时才收尾（这是"上一轮遗留的 idle"与"这一轮真的空回复"在消息层面无法
   区分所致）。
@@ -306,17 +392,17 @@ cd dsh-connect-qwenwork
 npm test
 ```
 
-九个套件、**161** 个用例，全部不联网、不依赖 npm 包。
+九个套件、**181** 个用例，全部不联网、不依赖 npm 包。
 
 | 套件 | 用例 | 覆盖 |
 |---|---|---|
 | `wsclient.test.mjs` | 13 | 握手、分片、控制帧、掩码、超大帧、UTF-8 校验 |
 | `sqlite.test.mjs` | 32 | 头部、序列类型、rowid、溢出页、损坏输入 |
-| `bridge.test.mjs` | 15 | token 鉴权、SSE 顺序、finish_reason、错误路径 |
-| `acp.test.mjs` | 30 | 控制信封、事件归一化、流式时序、遗留 idle、断线、32 KB 上限裁剪 |
+| `bridge.test.mjs` | 17 | token 鉴权、SSE 顺序、finish_reason、错误路径、标题请求就地答 |
+| `acp.test.mjs` | 47 | 控制信封、事件归一化、流式时序、遗留 idle、断线、线上字节预算、脚手架过滤、起名请求识别 |
 | `e2e.test.mjs` | 6 | 假会话上游 → 真客户端 → 真桥 → OpenAI 客户端 |
 | `auth.test.mjs` | 19 | Cookie 组头、主机匹配、路径、失败分类 |
-| `host.test.mjs` | 24 | `apply()` 的 provider 注册、pi-ai profile 契约、重启桥/快捷重启路由、目录、模型发现 |
+| `host.test.mjs` | 25 | `apply()` 的 provider 注册、pi-ai profile 契约、重启桥/快捷重启路由、目录、模型发现 |
 | `card.test.mjs` | 20 | 状态路由脱敏；`lib/client.js` 真实执行；字段名/路径对账 |
 | `cli.test.mjs` | 2 | CLI 模块顶层求值、help 里的子命令与实现对账 |
 

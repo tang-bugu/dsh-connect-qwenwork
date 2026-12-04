@@ -43,7 +43,7 @@ cd C:\Users\dell\Documents\deepseek-harness\default-workspace\dsh-connect-qwenwo
 npm run release
 ```
 
-这一条会依次做：跑 141 个用例 → `npm version patch` 把 `0.1.0` 改成 `0.1.1` 并提交、打 tag → 推送 tag。
+这一条会依次做：跑 181 个用例 → `npm version patch` 把 `0.1.0` 改成 `0.1.1` 并提交、打 tag → 推送 tag。
 
 推送那一刻工作流启动，做四件事：
 
@@ -60,7 +60,7 @@ tag 是显式的意图声明，也是事后唯一能对齐「版本 ↔ 提交�
 
 ## 为什么 CI 里不跑 `npm install`
 
-本包 141 个用例不依赖任何 npm 包：宿主提供的 4 个包（`@earendil-works/pi-ai` 等）由 `test/fixtures/stubs` 里的桩替代，测试自己链接和拆除（`tools/link-test-stubs.mjs`）。
+本包 181 个用例不依赖任何 npm 包：宿主提供的 4 个包（`@earendil-works/pi-ai` 等）由 `test/fixtures/stubs` 里的桩替代，测试自己链接和拆除（`tools/link-test-stubs.mjs`）。
 
 实测：工作区**没有** `node_modules` 时，9 个套件全部通过。所以工作流省掉 `npm install`，也省掉了「安装失败让发布莫名变红」这一整类问题。
 
