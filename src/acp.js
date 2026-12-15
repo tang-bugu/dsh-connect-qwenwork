@@ -1669,12 +1669,40 @@ export function normalizeUpdate(update) {
       const usage = usageOf(update)
       return usage === undefined ? undefined : { type: 'usage', usage }
     }
+    case SESSION_UPDATE_KINDS.TOOL_CALL:
+    case SESSION_UPDATE_KINDS.TOOL_CALL_UPDATE: {
+      // 上游在自己的远程沙箱里执行工具，本插件不会（也不能）在本地执行。
+      // 这里仍然把工具活动透传到界面，避免用户误以为「模型在写本地文件」
+      // 而看不到任何过程（issue #1）。文本形式而不是新的 OpenAI 流事件：
+      // 桥的出口是 OpenAI 兼容协议，非文本事件没有合法的表达形式。
+      const line = toolUpdateText(update, kind === SESSION_UPDATE_KINDS.TOOL_CALL)
+      return line.length === 0 ? undefined : { type: 'text', text: line }
+    }
     case SESSION_UPDATE_KINDS.USER_MESSAGE:
       // 上游会回显用户消息；转发会让正文重复。
       return undefined
     default:
       return undefined
   }
+}
+
+/**
+ * 把一条工具更新压成一行可读文本，供界面展示。
+ *
+ * 只取标题与状态（不展开 `rawInput` / `rawOutput`）：那些字段可能很大，
+ * 也可能包含上游沙箱里的完整文件内容，没有理由塞进对话正文。
+ */
+function toolUpdateText(update, isCall) {
+  const title = typeof update.title === 'string' && update.title.trim().length > 0
+    ? update.title.trim()
+    : (typeof update.kind === 'string' && update.kind.trim().length > 0
+      ? update.kind.trim()
+      : (typeof update.toolCallId === 'string' && update.toolCallId.length > 0 ? update.toolCallId : ''))
+  const status = typeof update.status === 'string' && update.status.trim().length > 0 ? update.status.trim() : ''
+  if (title.length === 0 && status.length === 0) return ''
+  const label = isCall ? '调用工具' : '工具状态'
+  const detail = [title, status].filter((part) => part.length > 0).join(' · ')
+  return `\n[${label}] ${detail}\n`
 }
 
 function textOf(content) {

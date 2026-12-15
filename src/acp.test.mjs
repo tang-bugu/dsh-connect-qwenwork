@@ -492,6 +492,33 @@ await test('usage_update maps token counts and never invents zeros', () => {
   assert.equal(normalizeUpdate({ sessionUpdate: 'usage_update' }), undefined)
 })
 
+await test('tool_call updates are surfaced as text, never executed', () => {
+  const call = normalizeUpdate({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'tc-1',
+    title: 'write file',
+    kind: 'edit',
+    status: 'pending',
+    rawInput: { path: '/workspace/x/index.html', content: 'SECRET-BODY' },
+  })
+  assert.ok(call !== undefined)
+  assert.equal(call.type, 'text')
+  assert.match(call.text, /调用工具/)
+  assert.match(call.text, /write file/)
+  assert.match(call.text, /pending/)
+  assert.ok(!call.text.includes('SECRET-BODY'), 'rawInput must not leak into the transcript')
+
+  const update = normalizeUpdate({
+    sessionUpdate: 'tool_call_update',
+    toolCallId: 'tc-1',
+    title: 'write file',
+    status: 'completed',
+  })
+  assert.ok(update !== undefined)
+  assert.match(update.text, /completed/)
+  assert.equal(normalizeUpdate({ sessionUpdate: 'tool_call' }), undefined)
+})
+
 /* ------------------------------------------------------------------ *
  * 连接与鉴权
  * ------------------------------------------------------------------ */
