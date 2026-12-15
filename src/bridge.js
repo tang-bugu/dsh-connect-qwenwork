@@ -29,12 +29,19 @@ import {
   AcpError,
   detectSessionTitleRequest,
   finishReasonOf,
+  jsonBytesOf,
   MAX_PROMPT_BYTES,
   PROMPT_TRUNCATION_NOTE,
   QwenWorkAcpClient,
   messagesToPrompt,
   systemScaffoldingNote,
 } from './acp.js'
+import {
+  createLocalToolStreamParser,
+  normalizeTools,
+  parseLocalToolText,
+  renderToolProtocol,
+} from './local-tools.js'
 
 /**
  * 拼 prompt 时的字节预算（沿用 `acp.js` 的线上字节口径）。
@@ -481,7 +488,17 @@ async function handleCompletions(request, response, body, context) {
     return
   }
 
-  const prompt = messagesToPrompt(messages)
+  // DSH 把本地工具放在 OpenAI `tools` 字段里，但千问办公的 ACP 协议没有
+  // 这个字段——不处理就会被静默忽略（issue #1）。这里把工具表渲染成一段
+  // 文本协议说明，随 prompt 一起送给上游；上游输出的调用块再由下面解析成
+  // OpenAI `tool_calls` 交回 DSH。执行与审批都在 DSH，桥只做翻译。
+  const toolProtocol = renderToolProtocol(body.tools)
+  // 只有客户端声明过的工具名才允许翻译成 tool_calls：模型编造的名字
+  // 按普通文本回退，免得把无效调用交给 DSH。
+  const toolNames = normalizeTools(body.tools).map((tool) => tool.name)
+  const prompt = toolProtocol.length === 0
+    ? messagesToPrompt(messages)
+    : composePromptWithTools(messages, toolProtocol)
   // 剥掉了多少脚手架要能从日志里看见：剥过头会把用户自己的指令一起吞掉，
   // 那时候模型会答非所问，而 prompt 本身看起来完全正常。
   const scaffolding = systemScaffoldingNote(messages)
@@ -515,10 +532,22 @@ async function handleCompletions(request, response, body, context) {
   })
 
   if (!stream) {
-    await writeBufferedCompletion(response, upstream, { id, created, model })
+    await writeBufferedCompletion(response, upstream, { id, created, model }, toolNames)
     return
   }
-  await writeStreamingCompletion(response, upstream, { id, created, model })
+  await writeStreamingCompletion(response, upstream, { id, created, model }, toolNames)
+}
+
+/**
+ * 把对话与本地工具协议拼成一条 prompt，并保证总线上字节不超过预算。
+ * 工具协议放在末尾（离模型最近），预算不足时先压对话历史。
+ */
+function composePromptWithTools(messages, toolProtocol) {
+  const sepCost = jsonBytesOf('\n\n')
+  const protocolCost = jsonBytesOf(toolProtocol)
+  const room = Math.max(0, MAX_PROMPT_BYTES - protocolCost - sepCost)
+  const body = messagesToPrompt(messages, { maxBytes: room })
+  return body.length === 0 ? toolProtocol : `${body}\n\n${toolProtocol}`
 }
 
 /**
@@ -557,14 +586,15 @@ export function writeLocalCompletion(response, content, meta, stream) {
 }
 
 /** 非流式：攒齐再回。`usage` 只在真的收到时才写，不编数字。 */
-async function writeBufferedCompletion(response, upstream, meta) {
-  let text = ''
+async function writeBufferedCompletion(response, upstream, meta, toolNames = []) {
+  const allowToolCalls = toolNames.length > 0
+  let rawText = ''
   let reasoning = ''
   let usage
   let stopReason = 'end_turn'
   try {
     for await (const event of upstream) {
-      if (event.type === 'text') text += event.text
+      if (event.type === 'text') rawText += event.text
       else if (event.type === 'reasoning') reasoning += event.text
       else if (event.type === 'usage') usage = event.usage
       else if (event.type === 'done') stopReason = event.stopReason
@@ -575,6 +605,14 @@ async function writeBufferedCompletion(response, upstream, meta) {
     })
     return
   }
+  const { text, calls } = allowToolCalls
+    ? parseLocalToolText(rawText, { toolNames })
+    : { text: rawText, calls: [] }
+  const toolCalls = calls.map((call, index) => ({
+    id: `call_${randomBytes(12).toString('hex')}_${index}`,
+    type: 'function',
+    function: { name: call.name, arguments: JSON.stringify(call.arguments ?? {}) },
+  }))
   writeJson(response, 200, {
     id: meta.id,
     object: 'chat.completion',
@@ -586,8 +624,9 @@ async function writeBufferedCompletion(response, upstream, meta) {
         role: 'assistant',
         content: text,
         ...(reasoning.length === 0 ? {} : { reasoning_content: reasoning }),
+        ...(toolCalls.length === 0 ? {} : { tool_calls: toolCalls }),
       },
-      finish_reason: finishReasonOf(stopReason),
+      finish_reason: toolCalls.length === 0 ? finishReasonOf(stopReason) : 'tool_calls',
     }],
     ...(usage === undefined ? {} : { usage: openAiUsage(usage) }),
   })
@@ -603,7 +642,8 @@ async function writeBufferedCompletion(response, upstream, meta) {
  * `reasoning_content` 是 DeepSeek 系的扩展字段，pi-ai 认得它并映射成思考块。
  * 千问办公的 `agent_thought_chunk` 正好对应，所以思考内容不会丢。
  */
-async function writeStreamingCompletion(response, upstream, meta) {
+async function writeStreamingCompletion(response, upstream, meta, toolNames = []) {
+  const allowToolCalls = toolNames.length > 0
   response.writeHead(200, {
     'Content-Type': 'text/event-stream; charset=utf-8',
     'Cache-Control': 'no-cache, no-transform',
@@ -635,16 +675,45 @@ async function writeStreamingCompletion(response, upstream, meta) {
     delta({ role: 'assistant' })
     let usage
     let stopReason = 'end_turn'
+    const parser = allowToolCalls ? createLocalToolStreamParser({ toolNames }) : undefined
+    let toolCallCount = 0
+    const emitToolCall = (call) => {
+      const index = toolCallCount
+      toolCallCount += 1
+      delta({
+        tool_calls: [{
+          index,
+          id: `call_${randomBytes(12).toString('hex')}_${index}`,
+          type: 'function',
+          function: { name: call.name, arguments: JSON.stringify(call.arguments ?? {}) },
+        }],
+      })
+    }
+    const emitText = (text) => {
+      for (const event of parser.push(text)) {
+        if (event.type === 'text') delta({ content: event.text })
+        else if (event.type === 'tool_call') emitToolCall(event)
+      }
+    }
     for await (const event of upstream) {
-      if (event.type === 'text') delta({ content: event.text })
+      if (event.type === 'text') {
+        if (parser === undefined) delta({ content: event.text })
+        else emitText(event.text)
+      }
       else if (event.type === 'reasoning') delta({ reasoning_content: event.text })
       else if (event.type === 'usage') usage = event.usage
       else if (event.type === 'done') stopReason = event.stopReason
     }
+    if (parser !== undefined) {
+      for (const event of parser.finish()) {
+        if (event.type === 'text') delta({ content: event.text })
+        else if (event.type === 'tool_call') emitToolCall(event)
+      }
+    }
     if (usage !== undefined) {
       send({ ...base, choices: [], usage: openAiUsage(usage) })
     }
-    delta({}, finishReasonOf(stopReason))
+    delta({}, toolCallCount > 0 ? 'tool_calls' : finishReasonOf(stopReason))
     response.write('data: [DONE]\n\n')
   } catch (error) {
     // 已经发了 200 和 SSE 头，没法再改状态码；用一条 error 事件把原因

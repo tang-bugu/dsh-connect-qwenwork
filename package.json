@@ -29,6 +29,7 @@
     "./auth": "./src/auth.js",
     "./acp": "./src/acp.js",
     "./bridge": "./src/bridge.js",
+    "./local-tools": "./src/local-tools.js",
     "./sqlite": "./src/sqlite.js",
     "./wsclient": "./src/wsclient.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
@@ -48,7 +49,7 @@
     "LICENSE"
   ],
   "scripts": {
-    "test": "node src/wsclient.test.mjs && node src/sqlite.test.mjs && node src/bridge.test.mjs && node src/acp.test.mjs && node src/e2e.test.mjs && node src/desktop-auth.test.mjs && node src/auth.test.mjs && node src/host.test.mjs && node src/card.test.mjs && node src/cli.test.mjs",
+    "test": "node src/wsclient.test.mjs && node src/sqlite.test.mjs && node src/bridge.test.mjs && node src/local-tools.test.mjs && node src/acp.test.mjs && node src/e2e.test.mjs && node src/desktop-auth.test.mjs && node src/auth.test.mjs && node src/host.test.mjs && node src/card.test.mjs && node src/cli.test.mjs",
     "release": "npm run test && npm version patch && git push --follow-tags"
   },
   "dsh": {
