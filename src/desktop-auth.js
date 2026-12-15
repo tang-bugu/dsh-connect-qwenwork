@@ -294,6 +294,7 @@ export class DesktopCredential {
     this.userDataDir = meta.userDataDir
     this.loginMethod = document.loginMethod
     this.schemaVersion = document.schemaVersion
+    this.source = meta.source ?? 'desktop-client'
   }
 
   /** 显示名。真机上 `user.name` 是 `bugu` 这种短名。 */
@@ -315,7 +316,7 @@ export class DesktopCredential {
   /** 脱敏描述：只给来源与身份片段，绝不带 token。 */
   describe() {
     return {
-      source: 'desktop-client',
+      source: this.source,
       filePath: this.filePath,
       displayName: this.displayName,
       username: this.user.username,
@@ -327,6 +328,39 @@ export class DesktopCredential {
       tokenBytes: typeof this.token === 'string' ? this.token.length : 0,
     }
   }
+}
+
+/**
+ * 手填 token / `QWENWORK_TOKEN` 路径的凭证对象。
+ *
+ * 与桌面端凭证保持同一形状（`token`、`authorization()`、`describe()`），
+ * 这样 ACP 客户端与设置卡片不需要区分来源。手填值不做严格 JWT 校验：
+ * 上游若拒绝会给出明确的 401/403，而不是让插件在本地抛
+ * `ReferenceError: manualCredential is not defined`。
+ */
+export function manualCredential(token, source = 'manual') {
+  const value = typeof token === 'string' ? token.trim() : ''
+  const claims = jwtClaims(value)
+  const exp = claims !== null && typeof claims === 'object' && typeof claims.exp === 'number'
+    ? claims.exp * 1000
+    : undefined
+  const username = typeof claims?.username === 'string' ? claims.username : undefined
+  const name = [claims?.name, username, claims?.email].find((part) => typeof part === 'string' && part.length > 0)
+  return new DesktopCredential(
+    {
+      token: value,
+      expiresAt: exp === undefined ? undefined : new Date(exp).toISOString(),
+      loginMethod: source,
+      user: {
+        name,
+        username: username ?? claims?.sub,
+        email: claims?.email,
+        planName: claims?.plan ?? claims?.planName,
+        tier: claims?.tier,
+      },
+    },
+    { source, filePath: undefined, userDataDir: undefined },
+  )
 }
 
 /**

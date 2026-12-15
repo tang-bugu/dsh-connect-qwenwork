@@ -50,7 +50,7 @@ import { PiAiAdapter } from '@deepseek-ai/dsh-llm-pi-ai'
 import { resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
 import z from '@deepseek-ai/schemastery'
 
-import { diagnoseDesktop, discoverCredentials, readCredential, looksLikeJwt } from './desktop-auth.js'
+import { diagnoseDesktop, readCredential, manualCredential } from './desktop-auth.js'
 import { QwenWorkAcpClient } from './acp.js'
 import { FALLBACK_MODELS, modelsFromModes, startBridge } from './bridge.js'
 
