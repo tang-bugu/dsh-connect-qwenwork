@@ -51,7 +51,7 @@ jobs:
             exit 1
           fi
 
-      # 本包的 141 个用例不依赖任何 npm 包：宿主提供的 4 个包由
+      # 本包的 181 个用例不依赖任何 npm 包：宿主提供的 4 个包由
       # test/fixtures/stubs 里的桩替代，测试自己链接/拆除
       # （tools/link-test-stubs.mjs）。所以这里**不跑 npm install**——
       # 省掉一次网络依赖，也就没有「安装失败让发布莫名其妙变红」的可能。
@@ -60,7 +60,7 @@ jobs:
         # npm 上出现什么。两者脱节会发出一个没人要求的版本号，且不可撤销。
         run: node scripts/check-version.mjs "${GITHUB_REF_NAME}"
 
-      - name: 单元测试（9 个套件 / 141 用例，不联网）
+      - name: 单元测试（9 个套件 / 181 用例，不联网）
         run: npm test
 
   publish:

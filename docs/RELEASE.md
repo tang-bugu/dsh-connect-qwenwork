@@ -1,5 +1,33 @@
 # dsh-connect-qwenwork 发布状态
 
+## 0.1.5（2026-12-05）——把对话真正接通
+
+这一版修的都是一路实测出来的故障，每条都对应一次真实失败：
+
+| 故障现象 | 根因 | 修法 |
+|---|---|---|
+| 长对话被上游 `close(1009)` 打断 | 预算按字符数算，而上游数的是 **JSON 转义后的帧字节** | `MAX_FRAME_BYTES` / `PROMPT_FRAME_OVERHEAD_BYTES` / `MAX_PROMPT_BYTES` 三个常量 + `jsonBytesOf` 系列按线上字节裁剪 |
+| 建会话偶发 `409 CONCURRENT_OPERATION` | 上游按用户维度加锁，且锁跨越「建会话 + 对话起步」整段 | 建会话这一步 promise 链串行 + 409 退避重试 4 次 |
+| 同一 WS 上并发对话互相踩死 | 一轮对话与外一轮共用连接 | 整轮 `acquireTurnSlot` 串行 |
+| 模型列表只有 4 个占位档位 | 上游没有「列模型」端点 | 用非法 `mode` 触发 `422 MODE_UNAVAILABLE` 拿 `allowed`，15 个真实 mode + 静态回落 |
+| 选中的模型不生效 | `stream` 把 `modelId` 丢了 | `client.prompt(prompt, { mode: modelId, signal })` 透传 |
+| 上游反问「你是不是粘错了东西」 | `system` 整段拼进 prompt，脚手架被当成用户的话 | 段级 + 行级过滤、注入回合整条丢、剥空时给中性 preamble、剥掉量写日志 |
+| 问一句话多出 2–3 个会话 | DSH 的会话标题请求也走了 provider | `detectSessionTitleRequest` + `writeLocalCompletion` 在桥里就地答 |
+
+测试：9 个套件、181 个用例全绿（`npm test`）。其中 `acp.test.mjs` 47、`bridge.test.mjs` 17、`host.test.mjs` 25。
+
+已知边界：`messagesToPrompt` 的脚手架识别是启发式的，用户自己写进 system 的句子若含 `ops_` / `run_code` 之类字样会被一并剥掉；宁可漏也不误伤 markdown 标题与代码围栏，这条是刻意选的。
+
+---
+
+## 0.1.4（2026-10-29）
+
+处理上游单条消息 32 KB 上限，加「快捷重启」与「重启桥」两条路由。
+
+---
+
+## 0.1.1 / 0.1.2（2026-10-28）
+
 时间：2026-10-28 11:15（Asia/Shanghai）
 
 ## 已完成

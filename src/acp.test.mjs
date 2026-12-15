@@ -13,17 +13,25 @@ import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 
 import {
+  CATALOG_PROBE_MODE,
   CONTROL,
   clipPromptText,
   controlEnvelope,
   contentToText,
+  DEFAULT_LOCAL_TITLE,
+  detectSessionTitleRequest,
   finishReasonOf,
   fitPromptForUpstream,
+  isInjectedTurnText,
   messagesToPrompt,
+  modesFromProbeBody,
   newPromptFrameBytes,
   normalizeUpdate,
   promptParams,
   QwenWorkAcpClient,
+  sanitizeSystemText,
+  systemScaffoldingNote,
+  truncateToBytes,
 } from './acp.js'
 
 const results = []
@@ -127,6 +135,24 @@ function stubFetch(options = {}) {
       return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
     }
     return new Response('{"error":"not found"}', { status: 404 })
+  }
+  return () => {
+    globalThis.fetch = original
+  }
+}
+
+/**
+ * 按第几次调用决定应答的 `fetch` 桩。
+ *
+ * `responder(attempt)` 从 1 开始计数：用来模拟"先 409、后成功"这种
+ * 需要看顺序的场景（`stubFetch` 只能给固定应答）。
+ */
+function stubFetchResponder(responder) {
+  const original = globalThis.fetch
+  let attempt = 0
+  globalThis.fetch = async () => {
+    attempt += 1
+    return responder(attempt)
   }
   return () => {
     globalThis.fetch = original
@@ -266,6 +292,92 @@ await test('messagesToPrompt skips empty turns entirely', () => {
   assert.equal(prompt, 'real')
 })
 
+await test('messagesToPrompt keeps the whole thing under the upstream byte budget', () => {
+  // 模拟 DSH 的真实形状：一条大 system + 一串历史 + 大工具输出，
+  // 单条就远超上游 32 KiB 的读缓冲。渲染后必须落在预算内，否则上游 1009。
+  const big = 'x'.repeat(20000)
+  // 工具输出要足够大：system 现在会被剥到 3 KiB 以内（脚手架剥离），
+  // 光靠大 system 已经顶不到预算，得让真正的大块历史来触发截断。
+  const huge = 'y'.repeat(60000)
+  const messages = [
+    { role: 'system', content: big },
+    { role: 'user', content: 'first question' },
+    { role: 'tool', content: huge },
+    { role: 'assistant', content: 'an answer' },
+    { role: 'user', content: 'latest question' },
+  ]
+  const prompt = messagesToPrompt(messages, { maxBytes: 31 * 1024 })
+  assert.ok(Buffer.byteLength(prompt, 'utf8') <= 31 * 1024, 'prompt exceeds the byte budget')
+  // 最新的用户输入必须留下——丢它不是压缩，是失忆。
+  assert.match(prompt, /latest question/)
+  // 被丢的部分要有痕迹，模型才知道自己看到的是残缺上下文。
+  assert.match(prompt, /较早的内容已省略/)
+})
+
+await test('messagesToPrompt counts multi-byte characters in bytes, not code units', () => {
+  // 中文每字 3 字节：5000 个汉字 = 15000 字节，按字符数算会严重低估。
+  const chinese = '千'.repeat(5000)
+  const prompt = messagesToPrompt([{ role: 'user', content: chinese }], { maxBytes: 3000 })
+  assert.ok(Buffer.byteLength(prompt, 'utf8') <= 3000, 'byte budget violated on CJK text')
+  // 截断不能切出半个汉字（那样会变成 U+FFFD，上游看到的是乱码）。
+  assert.ok(!prompt.includes('\uFFFD'), 'truncation produced a replacement character')
+})
+await test('messagesToPrompt strips harness scaffolding from the system turn', () => {
+  // 真实形状：DSH 的 system 里塞着工具 SDK 声明和上下文压缩策略。
+  // 原样转发时上游直接答「你这条消息里只有一段工具类型定义」。
+  const prompt = messagesToPrompt([
+    {
+      role: 'system',
+      content: [
+        '你是 lead，一个 coding agent。',
+        'interface ToolArgsMap { ops_bash: { command: string } }',
+        'You have a status bar. 你有一个状态栏展示给用户。',
+        'Paths beginning with @ are the ones the user referenced.',
+      ].join('\n\n'),
+    },
+    { role: 'user', content: '你是谁？' },
+  ])
+  assert.equal(prompt, '你是 lead，一个 coding agent。\n\n你是谁？')
+  assert.ok(!prompt.includes('ToolArgsMap'), 'tool schema leaked into the prompt')
+  assert.ok(!prompt.includes('状态栏'), 'status-bar rules leaked into the prompt')
+})
+
+await test('a system turn made only of scaffolding becomes a neutral preamble', () => {
+  const prompt = messagesToPrompt([
+    { role: 'system', content: 'interface ToolArgsMap { x: string }' },
+    { role: 'user', content: 'hi' },
+  ])
+  // 剥空了不能留空字符串：上游会把空 system 当成没有设定。
+  assert.match(prompt, /对话助手/)
+  assert.ok(!prompt.includes('ToolArgsMap'))
+})
+
+await test('systemScaffoldingNote reports only when something was removed', () => {
+  const clean = [{ role: 'system', content: '你是助手。' }]
+  assert.equal(systemScaffoldingNote(clean), undefined)
+  const dirty = [{ role: 'system', content: 'x'.repeat(500) + ' ops_bash ' + 'y'.repeat(500) }]
+  const note = systemScaffoldingNote(dirty)
+  assert.ok(typeof note === 'string' && note.includes('stripped'), 'expected a stripping note')
+})
+
+await test('messagesToPrompt leaves a short conversation untouched', () => {
+  const messages = [
+    { role: 'system', content: 'sys' },
+    { role: 'user', content: 'hi' },
+  ]
+  assert.equal(messagesToPrompt(messages), 'sys\n\nhi')
+})
+
+await test('truncateToBytes never splits a code point', () => {
+  const text = '千问办公'
+  for (let limit = 0; limit <= Buffer.byteLength(text, 'utf8') + 3; limit += 1) {
+    const out = truncateToBytes(text, limit)
+    assert.ok(Buffer.byteLength(out, 'utf8') <= Math.max(limit, 0), `limit ${limit} exceeded`)
+    assert.ok(!out.includes('\uFFFD'), `limit ${limit} produced a replacement character`)
+    assert.ok(text.startsWith(out), `limit ${limit} did not produce a prefix`)
+  }
+})
+
 await test('promptParams only carries text blocks', () => {
   const params = promptParams('sess-1', 'hello')
   assert.equal(params.sessionId, 'sess-1')
@@ -333,7 +445,7 @@ await test('messagesToPrompt drops the oldest turns first when over budget', () 
   assert.match(prompt, /SYSTEM-PROMPT/)
   assert.match(prompt, /NEWEST-QUESTION/)
   assert.doesNotMatch(prompt, /OLD-/)
-  assert.match(prompt, /省略较早的/)
+  assert.match(prompt, /较早的内容已省略/)
 })
 
 await test('messagesToPrompt clips a single oversized newest turn instead of dropping it', () => {
@@ -342,8 +454,10 @@ await test('messagesToPrompt clips a single oversized newest turn instead of dro
     { role: 'user', content: `HUGE-${'z'.repeat(9000)}-TAIL` },
   ], { maxBytes: 3000 })
   assert.ok(Buffer.byteLength(prompt, 'utf8') <= 3000)
+  // 头 60% + 尾 40%：两头都要留，中间才是被省略的。
   assert.match(prompt, /HUGE-/)
   assert.match(prompt, /TAIL/)
+  assert.match(prompt, /…/)
 })
 
 await test('normalizeUpdate keeps agent text and drops the user echo', () => {
@@ -691,7 +805,179 @@ await test('verifyCredential returns the identity on success', async () => {
   }
 })
 
+
+/* ------------------------------------------------------------------ *
+ * 模型目录与整轮串行（都是真机上踩出来的约束）
+ * ------------------------------------------------------------------ */
+
+await test('modesFromProbeBody reads detail.allowed and de-duplicates', () => {
+  const body = JSON.stringify({
+    code: 'MODE_UNAVAILABLE',
+    detail: { allowed: ['flash', 'pro', 'pro', ' ', 'glm-5.3-flash'], mode: 'x' },
+  })
+  assert.deepEqual(modesFromProbeBody(body), ['flash', 'pro', 'glm-5.3-flash'])
+  // 不是 JSON、没有 allowed、allowed 不是数组：一律空，不抛。
+  assert.deepEqual(modesFromProbeBody('not json'), [])
+  assert.deepEqual(modesFromProbeBody('{"code":"X"}'), [])
+  assert.deepEqual(modesFromProbeBody('{"detail":{"allowed":"flash"}}'), [])
+})
+
+await test('fetchModeCatalog probes with a sentinel mode and returns the list', async () => {
+  const original = globalThis.fetch
+  let sentBody
+  globalThis.fetch = async (_url, init) => {
+    sentBody = JSON.parse(String(init?.body ?? '{}'))
+    return new Response(JSON.stringify({ code: 'MODE_UNAVAILABLE', detail: { allowed: ['flash', 'qwen4-max'] } }), { status: 422 })
+  }
+  try {
+    const client = new QwenWorkAcpClient({
+      resolveCredential: () => ({ token: 't', authorization: () => 'Bearer t' }),
+      log: () => {},
+      restOrigin: 'https://qwenwork.invalid',
+    })
+    const modes = await client.fetchModeCatalog()
+    assert.deepEqual(modes, ['flash', 'qwen4-max'])
+    // 探测**必须是**一个不可能撞上真名的 mode：否则上游会把探测当成正常建会话。
+    assert.equal(sentBody.mode, CATALOG_PROBE_MODE)
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+await test('a 409 CONCURRENT_OPERATION is retried instead of failing the turn', async () => {
+  const restore = stubFetchResponder((attempt) => (attempt < 3
+    ? new Response('{"code":"CONCURRENT_OPERATION"}', { status: 409 })
+    : new Response(JSON.stringify({ id: 'sess-late' }), { status: 201 })))
+  const { client, setOnSend } = makeClient({ sessionBusyBackoffMs: 1 })
+  autoAnswer(setOnSend, {
+    script: (update, status) => {
+      update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } })
+      idle(status)
+    },
+  })
+  const events = []
+  try {
+    for await (const event of client.prompt('hi', {})) events.push(event)
+  } finally {
+    restore()
+    client.close()
+  }
+  assert.equal(events.at(-1).type, 'done')
+})
+
+await test('a second turn waits for the first one to finish', async () => {
+  const restore = stubFetch()
+  const { client, setOnSend } = makeClient({ sessionBusyBackoffMs: 1 })
+  /** 每次 new_prompt 的时刻，用来判断两轮有没有重叠。 */
+  const order = []
+  let running = 0
+  let overlapped = false
+  autoAnswer(setOnSend, {
+    script: (update, status, socket) => {
+      running += 1
+      if (running > 1) overlapped = true
+      order.push('start')
+      update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'x' } })
+      // 故意拖一拍再收尾：让"并发"有机会真的重叠。
+      setTimeout(() => {
+        running -= 1
+        order.push('end')
+        idle(status)
+      }, 30)
+    },
+  })
+  try {
+    await Promise.all([
+      (async () => { for await (const _ of client.prompt('one', {})) { /* drain */ } })(),
+      (async () => { for await (const _ of client.prompt('two', {})) { /* drain */ } })(),
+    ])
+  } finally {
+    restore()
+    client.close()
+  }
+  // 上游按用户只支持一轮对话在飞：两轮必须**先起后完**，不能交叉。
+  assert.equal(overlapped, false, `two turns overlapped: ${order.join(',')}`)
+  assert.deepEqual(order, ['start', 'end', 'start', 'end'])
+})
+
 /* ------------------------------------------------------------------ */
+
+await test('messagesToPrompt drops harness turns that arrive as user messages', () => {
+  // 实测形状：技能目录挂在 <system-reminder> 里、批处理提示以 "# Batch tool calls"
+  // 开头、压缩检查点以 "This is an automatically generated checkpoint" 开头。
+  // 它们全是 user 角色，只过滤 system 的话会原样发给上游（22187 字符里的 21835）。
+  const skillCatalog = '<system-reminder>\nThe available skill catalog changed.\n<available_skills>\n- office: ...'
+  const batching = '# Batch tool calls\n\nGroup independent calls in one run_code program\n' + 'x'.repeat(5000)
+  const checkpoint = 'This is an automatically generated checkpoint condensing an earlier span of the conversation.'
+  const stamp = 'Time sampled while preparing turn 3, step 45: 2026-12-04T21:20:39+08:00[Asia/Shanghai]'
+  const prompt = messagesToPrompt([
+    { role: 'user', content: skillCatalog },
+    { role: 'user', content: '你是谁' },
+    { role: 'user', content: batching },
+    { role: 'user', content: checkpoint },
+    { role: 'user', content: stamp },
+  ])
+  assert.equal(prompt, '你是谁')
+})
+
+await test('isInjectedTurnText leaves a human question alone', () => {
+  assert.equal(isInjectedTurnText('说一说你对我的认识'), false)
+  assert.equal(isInjectedTurnText('看起来可以了，但千问的回复好像表明中转得没有那么干净，你修复一下'), false)
+  // 用户自己提到这个词不算插入项：锚点要求出现在开头。
+  assert.equal(isInjectedTurnText('这个 <system-reminder> 是干什么的'), false)
+})
+
+await test('a session-title request is answered locally instead of opening an upstream session', () => {
+  // 实测：DSH 开新会话先让模型起标题，route 是 provider: qwenwork —— 于是每次
+  // 新开会话都在上游白烧一个会话（575/576/581 字符各一条）。
+  const messages = [
+    { role: 'system', content: 'Create a concise title for an AI coding-assistant session from the supplied human messages.\nReturn only the title on one line.' },
+    {
+      role: 'user',
+      source: { kind: 'dsh-session-title-llm' },
+      content: [{ type: 'text', text: 'Generate the session title from this JSON array of human messages:\n[{"seq":10,"text":"你是谁"}]' }],
+    },
+  ]
+  const title = detectSessionTitleRequest(messages)
+  assert.equal(title.prompt, '你是谁')
+  assert.deepEqual(title.texts, ['你是谁'])
+  assert.equal(messagesToPrompt(messages), '你是谁')
+})
+
+await test('a normal conversation is not mistaken for a title request', () => {
+  assert.equal(detectSessionTitleRequest([
+    { role: 'system', content: 'sys' },
+    { role: 'user', content: '帮我给这个函数起个名字' },
+  ]), undefined)
+})
+
+await test('the local title falls back and clips when it has to', () => {
+  const unparsable = detectSessionTitleRequest([
+    { role: 'user', source: { kind: 'dsh-session-title-llm' }, content: 'Generate the session title from this JSON array of human messages:\nnot json' },
+  ])
+  assert.equal(unparsable.prompt, DEFAULT_LOCAL_TITLE)
+  const long = '一'.repeat(80)
+  const clipped = detectSessionTitleRequest([
+    { role: 'user', source: { kind: 'dsh-session-title-llm' }, content: 'Generate the session title from this JSON array of human messages:\n[{"seq":1,"text":"' + long + '"}]' },
+  ])
+  assert.equal([...clipped.prompt].length, 24)
+})
+
+await test('a realistic dirty conversation keeps the human question and drops the rest', () => {
+  const messages = [
+    { role: 'system', content: 'You are a coding agent powered by the qwen4-max model.\n\nOn Windows, workdir accepts D:/repo or /d/repo; drive-less /tmp or / is not a Windows workdir.' },
+    { role: 'user', content: '说明一下\n' + 'z'.repeat(100) },
+    { role: 'user', content: '<system-reminder>\nThe available skill catalog changed.\n<available_skills>' + 'k'.repeat(22000) },
+    { role: 'user', content: '接着说' },
+    { role: 'user', content: '说一说你对我的认识' },
+  ]
+  const prompt = messagesToPrompt(messages)
+  assert.ok(prompt.includes('说一说你对我的认识'), 'the human question must survive')
+  assert.ok(!prompt.includes('available_skills'))
+  assert.ok(!prompt.includes('coding agent powered by'))
+  assert.ok(!prompt.includes('较早的内容已省略'), 'nothing should need truncating any more')
+  assert.ok(Buffer.byteLength(prompt, 'utf8') < 400, `prompt is ${Buffer.byteLength(prompt, 'utf8')} bytes`)
+})
 
 process.stdout.write(`\n${results.join('\n')}\n\n`)
 process.stdout.write(failures === 0

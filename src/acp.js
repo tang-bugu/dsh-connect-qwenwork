@@ -259,6 +259,427 @@ export function fitPromptForUpstream(
 }
 
 /**
+ * 探测模型清单用的假 `mode`。
+ *
+ * 上游对非法 `mode` 的应答是 422 + `detail.allowed`（完整合法清单），比
+ * "能不能列出模型"这种猜测可靠得多。取一个不可能撞上真名的值，免得某天
+ * 上游真的加了个叫 probe 的档位、探测反而变成"建了个会话"。
+ */
+export const CATALOG_PROBE_MODE = '__dsh_catalog_probe__'
+
+/**
+ * 撞上 409 `CONCURRENT_OPERATION` 时的重试节奏。
+ *
+ * 实测上游那把锁是**按用户**且跨越"建会话 + 对话起步"整段的：一次对话开始
+ * 后前几秒里另一次 session start 仍会 409，约 4 秒后才放行。4 次退避
+ * （1+2+3+4=10 秒）足够越过它，又不会让用户等太久。
+ */
+export const SESSION_BUSY_RETRIES = 4
+export const SESSION_BUSY_BACKOFF_MS = 1000
+
+/** 可被 signal 打断的 sleep；被打断时抛 ABORTED。 */
+function sleep(ms, signal) {
+  if (signal?.aborted) return Promise.reject(new AcpError('aborted', 'ABORTED'))
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    // **不能** `unref()`：退避期里事件循环可能只剩这个定时器（还没连
+    // WebSocket 时就是如此），unref 会让进程直接退出、promise 永远悬着。
+    // 实测表现是 node --test 报 "unsettled top-level await"。
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(new AcpError('aborted', 'ABORTED'))
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+/**
+ * 从 422 的报错体里抠出合法 mode 列表。
+ *
+ * 宽容一点：只要 body 里能找到 `allowed`（顶层或 `detail` 里）且是非空
+ * 字符串数组就当成功。上游换外壳时不至于让整条刷新链断掉。
+ */
+export function modesFromProbeBody(text) {
+  let body
+  try {
+    body = JSON.parse(text)
+  } catch {
+    return []
+  }
+  const candidate = body?.detail?.allowed ?? body?.allowed ?? body?.data?.allowed
+  if (!Array.isArray(candidate)) return []
+  const out = []
+  const seen = new Set()
+  for (const item of candidate) {
+    if (typeof item !== 'string') continue
+    const id = item.trim()
+    if (id.length === 0 || seen.has(id)) continue
+    seen.add(id)
+    out.push(id)
+  }
+  return out
+}
+
+/**
+ * 单条 prompt 的**实发帧**字节预算。
+ *
+ * 为什么要有：上游 `chat-ws` 对入站消息的读缓冲卡在 32 KiB，超了直接
+ * `close(1009, "read limited at 32769 bytes")` —— 连接当场死，一个字的回复
+ * 都拿不到。DSH 按无状态模型设计，每轮都重发全量上下文（含大工具输出、
+ * 整份文件），几千 token 就会越过这条线，所以必须在发送前截。
+ *
+ * 实测边界（2026-12-04 二分法，帧长按 `JSON.stringify` 之后的整帧量）：
+ * 帧 32604 字节成功，帧 34012 字节被 `close(1009)` 打掉，取 32000 作上限。
+ *
+ * **口径**：这里算的是 JSON 编码后的字节数，不是原文 UTF-8 字节数。两者差
+ * 得很远——中文每字仍 3 字节，但换行 `\n` 在 JSON 里是 `\\n`（2 字节）、
+ * 双引号是 `\\"`（2 字节）、控制字符是 `\\u00XX`（6 字节）。早前按原文
+ * UTF-8 计数，遇到换行密集的上下文（工具输出、代码块）会低估三四成，
+ * 截到"31 KiB"实发帧照样 1009。
+ */
+export const MAX_FRAME_BYTES = 32000
+
+/**
+ * `new_prompt` 信封的固定开销：sessionId、JSON-RPC id、字段名、`type`。
+ *
+ * 实测 `Buffer.byteLength(JSON.stringify(controlEnvelope('new_prompt',
+ * promptParams('x'.repeat(36), ''), 12345)))` = **178**。
+ */
+export const PROMPT_FRAME_OVERHEAD_BYTES = 178
+
+/** 留给 prompt 文本本身的线上预算（JSON 编码后字节）。 */
+export const MAX_PROMPT_BYTES = MAX_FRAME_BYTES - PROMPT_FRAME_OVERHEAD_BYTES
+
+/** 字节预算被触发时写在 prompt 里的说明，免得模型以为自己看的是全文。 */
+export const PROMPT_TRUNCATION_NOTE = '[上下文过长，较早的内容已省略]'
+
+/** 各角色在 prompt 里的前缀；算预算时一起算进去。 */
+function rolePrefixOf(role) {
+  if (role === 'assistant') return 'Assistant: '
+  if (role === 'tool') return 'Tool result: '
+  return ''
+}
+
+/**
+ * DSH 的 system 消息里绝大部分是 **harness 自己的脚手架**：工具 SDK 的
+ * TypeScript 声明、上下文压缩策略、状态栏规则、技能目录……
+ *
+ * 原样转发的后果实测过：用户只问了一句「你是谁？」，千问办公回的是
+ * 「你这条消息里只有一段工具类型定义和一套上下文压缩说明，看起来像是从
+ * 其他系统粘过来的残留内容」——它把脚手架当成了用户的话。
+ *
+ * 所以按段落过滤：命中特征的段落整段丢掉；整段都是脚手架时换成一句中性
+ * 说明。用户真正写下的短指令不含这些特征，不会被误伤。
+ */
+export const SYSTEM_PROMPT_BUDGET_BYTES = 3000
+
+/** 脚手架全被剥掉时的替身：保住「在跟人对话」的前提，但不虚构人设。 */
+export const DEFAULT_SYSTEM_PREAMBLE = '你是千问办公的对话助手，请直接回答用户的问题。'
+
+/**
+ * 「给会话起个名字」请求的标记。
+ *
+ * DSH 开一个新会话会先让模型起标题，而这条请求**走的是同一个 provider**
+ * （实测 `session/title-llm-request` 的 route 就是 `provider: qwenwork`）。
+ * 于是每次新开会话都白烧一个上游会话：上游 `/api/chat-sessions` 里对应出现
+ * 了 575/576/581 字符的三条 `Create a concise title for ...`。
+ *
+ * 识别锚点两层：消息自带的 `source.kind` 最准；缺失时退回「system 首句 +
+ * user 开头」这一对特征。
+ */
+export const TITLE_REQUEST_SOURCE_KIND = 'dsh-session-title-llm'
+
+const TITLE_REQUEST_SYSTEM = /^\s*Create a concise title for an AI coding-assistant session/i
+const TITLE_REQUEST_USER = /^\s*Generate the session title from this JSON array of human messages:/i
+
+/** 本地兜底标题的最大码点数（标题是给人看的，按字算不按字节算）。 */
+export const LOCAL_TITLE_MAX_CHARS = 24
+
+/** 起名请求里连人类消息都解析不出来时的兜底。 */
+export const DEFAULT_LOCAL_TITLE = '新会话'
+
+/**
+ * 落在 **user 角色**上的 harness 插入项。
+ *
+ * 这是「中转不干净」真正的主源（实测）：只过滤 system 之后，上游仍收到
+ * 22187 字符，其中 `<system-reminder>` 技能目录 21835 字节、批处理指引
+ * 8203 字节、压缩检查点 15027 字节、时间戳 262 字节。它们不是用户说的话。
+ */
+export const INJECTED_TURN_PATTERNS = [
+  /^\s*<system-reminder>/i,
+  /<available_skills>/i,
+  /^\s*This is an automatically generated checkpoint/i,
+  /^\s*The following information describes your current session/i,
+  /^\s*\[model changed:/i,
+  /^\s*Time sampled while preparing/i,
+  /^\s*# Batch tool calls/i,
+  /^\s*Your last program\b/i,
+]
+
+/**
+ * harness 自述行为规则的行。
+ *
+ * 这些句子按段挂在 system 里，段级过滤挡不住（每段第一句离特征词隔着几行）
+ * 而 3000 字节预算又刚好给它们留了位置——实测回放真实 system 后仍剩 16 块
+ * 全是这类英文规则。它们是给 coding agent 的契约，跟聊天用户毫无关系。
+ */
+export const SCAFFOLDING_RULE_LINE_PATTERNS = [
+  // 实测两种措辞：'You are an AI agent powered by DeepSeek Harness.' 与
+  // 'You are a coding agent powered by the qwen4-max model.'——冠词在，别漏。
+  /^\s*You are an? (?:coding )?agent\b/i,
+  /^\s*You are a coding agent running on/i,
+  /^\s*On Windows, workdir accepts/i,
+  /^\s*The host session sandbox remains authoritative/i,
+  /^\s*A missing exitCode or failed status is not success/i,
+  /^\s*Promotion is not command completion/i,
+  /^\s*Non-zero exits are reported as/i,
+  /^\s*Read an existing file before overwriting/i,
+  /^\s*Read a file before editing it/i,
+  /^\s*Track every background job id/i,
+  /^\s*web_search results are external/i,
+  /^\s*web_fetch returns external/i,
+  /^\s*create_goal may infer goal intent/i,
+  /^\s*Only create or modify scheduled tasks/i,
+  /^\s*Start independent delegations with/i,
+  /^\s*Bash, formatters, code generators, and scripts/i,
+]
+
+/**
+ * 只在 harness 自己生成的文本里出现的特征。
+ *
+ * 挑得比较硬：工具函数名、内部模块名、宿主文件名。用户自己写的 system
+ * 指令不会包含 ops_bash 或 app.asar 这类词。
+ */
+export const SCAFFOLDING_PATTERNS = [
+  /\bops_[a-z][a-z0-9_]*/i,
+  /\brun_code\b/,
+  /\bbillion-context\b/i,
+  /\bDeepSeek\s+Harness\b/i,
+  /\bacp_status\b/,
+  /\bdecompress\b/i,
+  /interface\s+ToolArgsMap/,
+  /interface\s+ToolOutputMap/,
+  // 类型声明的残片：`[K in ToolName]: (args: ToolArgsMap[K]) => ...` 这种行
+  // 出现在 system 里而所在段落不含 `interface`，段级过滤漏掉过它（实测）。
+  /\bToolArgsMap\b/,
+  /\bToolOutputMap\b/,
+  /\bToolName\b/,
+  /\bToolCallError\b/,
+  /available_skills|available skills/i,
+  /app\.asar/i,
+  /状态栏/,
+  /Current working directory/i,
+  /workspace root/i,
+  /Paths\s+(?:that\s+)?begin(?:s|ning)?\s+with\s+@/i,
+]
+
+/**
+ * 只剥段不够：harness 的 system 里挂着大量工具文档的碎句，它们跟正文之间
+ * 未必有空行，段级过滤会整段留下。实测 residue 就长这样——
+ * 「You are an AI agent running inside the harness.」「Provide exactly one of
+ * command or script_path.」「Program-only SDK bindings:」——每一句都够把上游
+ * 带进「你是不是粘错了东西」的思路里，所以再逐行过一遍。
+ */
+export const SCAFFOLDING_LINE_PATTERNS = [
+  /inside the harness/i,
+  /running on the [\w.\-]+ model/i,
+  /Program-only SDK bindings/i,
+  /Provide exactly one of/i,
+  /^\s*declare (?:const|class|function) /,
+  /^\s*(?:interface|type|export)\s+[A-Za-z_$]/,
+  /reach every tool the SDK declares/i,
+  /call tools as `await tools/i,
+  /^\s*Inside the program:?\s*$/,
+  /^\s*Prefer showing the primary results/i,
+  /^\s*The program is the body of an async function/i,
+  /^\s*Program-only SDK bindings/i,
+]
+
+function lineLooksLikeScaffolding(line) {
+  return SCAFFOLDING_LINE_PATTERNS.some((pattern) => pattern.test(line))
+    || SCAFFOLDING_RULE_LINE_PATTERNS.some((pattern) => pattern.test(line))
+}
+
+/** 这条内容是不是 harness 自己插进来的（而不是用户在说话）。 */
+export function isInjectedTurnText(content) {
+  const text = contentToText(content)
+  if (text.length === 0) return false
+  const head = text.trimStart().slice(0, 400)
+  return INJECTED_TURN_PATTERNS.some((pattern) => pattern.test(head))
+    || INJECTED_TURN_PATTERNS.some((pattern) => pattern.test(text.slice(0, 400)))
+}
+
+/** 从起名请求的正文里抠出人类消息原文。[{"seq":10,"text":"你是谁"}] */
+function parseTitleTexts(userText) {
+  if (typeof userText !== 'string') return []
+  const at = userText.indexOf('[')
+  if (at < 0) return []
+  try {
+    const parsed = JSON.parse(userText.slice(at))
+    if (!Array.isArray(parsed)) return []
+    return parsed.map((entry) => entry?.text).filter((text) => typeof text === 'string')
+  } catch {
+    return []
+  }
+}
+
+/** 本地标题：直接用用户自己说的话，不虚构。 */
+function localTitlePrompt(userText) {
+  const seed = parseTitleTexts(userText).find((text) => text.trim().length > 0)
+  if (seed === undefined) return DEFAULT_LOCAL_TITLE
+  const flat = seed.replace(/\s+/g, ' ').trim()
+  const chars = [...flat]
+  return chars.length <= LOCAL_TITLE_MAX_CHARS ? flat : chars.slice(0, LOCAL_TITLE_MAX_CHARS).join('')
+}
+
+/**
+ * 识别 DSH 的「给会话起个名字」请求；识别到就返回本地算好的标题。
+ *
+ * 实测形状（本会话 `session/title-llm-request` 记录，2026-12-04）：
+ *
+ *   system:   'Create a concise title for an AI coding-assistant session from the supplied human messages. ...'
+ *   messages: [{ role: 'user', source: { kind: 'dsh-session-title-llm' },
+ *                content: [{ type: 'text', text: 'Generate the session title from this JSON array of human messages:\n[{"seq":10,"text":"你是谁"}]' }] }]
+ *   maxTokens: 4096
+ */
+export function detectSessionTitleRequest(messages) {
+  const list = Array.isArray(messages) ? messages : []
+  let marked = false
+  let systemHit = false
+  let userHit
+  for (const message of list) {
+    if (message?.source?.kind === TITLE_REQUEST_SOURCE_KIND) marked = true
+    const text = contentToText(message?.content)
+    if (text.length === 0) continue
+    const role = String(message?.role ?? '')
+    if (role === 'system' && TITLE_REQUEST_SYSTEM.test(text)) systemHit = true
+    if (role === 'user' && TITLE_REQUEST_USER.test(text)) userHit = text
+  }
+  if (!marked && !(systemHit && userHit !== undefined)) return undefined
+  return { prompt: localTitlePrompt(userHit), texts: parseTitleTexts(userHit) }
+}
+
+/** 剥掉 harness 脚手架，只留下用户真正想让模型看到的那部分 system 指令。 */
+export function sanitizeSystemText(text) {
+  if (typeof text !== 'string' || text.length === 0) return ''
+  // 一整坨、内部没有空行可切：命中特征就整段换掉，而不是截一段残渣过去。
+  const blocks = text.split(/\n{2,}/)
+  const survivorBlocks = []
+  for (const block of blocks) {
+    if (SCAFFOLDING_PATTERNS.some((pattern) => pattern.test(block))) continue
+    // 段没整体命中，但里面可能夹着工具文档的碎句：逐行再筛一次。
+    const survivors = block.split('\n').filter((line) => !lineLooksLikeScaffolding(line))
+    const joined = survivors.join('\n').trim()
+    if (joined.length === 0) continue
+    // 只剩一个悬空的代码围栏（工具文档被切碎后的残渣，实测就剩过 ```ts）：
+    // 它给上游的信号是「这里本来有段代码，但没了」，比空更糟。
+    if (/^`{3,}[\w-]*$/.test(joined)) continue
+    survivorBlocks.push(joined)
+  }
+  if (survivorBlocks.length === 0) return DEFAULT_SYSTEM_PREAMBLE
+  let cleaned = survivorBlocks.join('\n\n').trim()
+  if (cleaned.length === 0) return DEFAULT_SYSTEM_PREAMBLE
+  if (jsonBytesOf(cleaned) > SYSTEM_PROMPT_BUDGET_BYTES) {
+    cleaned = `${truncateToJsonBytes(cleaned, SYSTEM_PROMPT_BUDGET_BYTES)}…`
+  }
+  return cleaned
+}
+
+/** 供桥侧记日志：system 里被剥掉了多少字节。全没剥时返回 undefined。 */
+export function systemScaffoldingNote(messages) {
+  let stripped = 0
+  let kept = 0
+  for (const message of messages ?? []) {
+    const role = String(message?.role ?? 'user')
+    if (role !== 'system' && role !== 'developer') continue
+    const raw = contentToText(message?.content)
+    const clean = sanitizeSystemText(raw)
+    stripped += Math.max(0, jsonBytesOf(raw) - jsonBytesOf(clean))
+    kept += jsonBytesOf(clean)
+  }
+  if (stripped <= 0) return undefined
+  return `stripped ${stripped} bytes of harness scaffolding from system prompt (kept ${kept})`
+}
+
+/**
+ * 一个字符在 JSON 字符串里的线上字节数。
+ *
+ * JSON 只字面保留 `U+0020`–`U+007E` 的子集；其余规则：
+ *  - `"` 与 `\` 转义成两字节（`\"`、`\\`）；
+ *  - 退格/换页/换行/回车/制表转成 `\n` 这类两字节；
+ *  - 其余控制字符走 `\u00XX`，六字节；
+ *  - 非 ASCII（中文等）原样输出，按 UTF-8 计（中文 3 字节）。
+ *
+ * 用逐码点累加而不是 `JSON.stringify(text).length` 是因为要能"边装边算"，
+ * 不需要为了量一次就把整段前缀再编码一遍。
+ */
+function jsonCharBytes(char) {
+  const code = char.codePointAt(0)
+  if (char === '"' || char === '\\') return 2
+  if (code < 0x20) return (char === '\n' || char === '\r' || char === '\t' || char === '\b' || char === '\f') ? 2 : 6
+  return Buffer.byteLength(char, 'utf8')
+}
+
+/** 一段文本在 JSON 字符串里的线上字节数（不含两端引号）。 */
+export function jsonBytesOf(text) {
+  if (typeof text !== 'string' || text.length === 0) return 0
+  // 纯 ASCII 且无需要转义的字符时，线上字节数就是长度。
+  if (/^[\x20-\x21\x23-\x5b\x5d-\x7e]*$/.test(text)) return text.length
+  let total = 0
+  for (const char of text) total += jsonCharBytes(char)
+  return total
+}
+
+/**
+ * 按**线上字节**（JSON 编码后）截断，不切断多字节字符，也不留下半个转义。
+ *
+ * 逐码点累加（`for...of` 按码点迭代，代理对不会被劈开），一旦超预算就停。
+ * 早前的写法按"超出量除以 3 回退字符数"估算，遇到 `maxBytes` 比单个汉字还小
+ * 时会退化成原地不动——死循环，实测直接把测试进程挂住。
+ */
+export function truncateToJsonBytes(text, maxBytes) {
+  if (!(maxBytes > 0)) return ''
+  if (jsonBytesOf(text) <= maxBytes) return text
+  let used = 0
+  let end = 0
+  for (const char of text) {
+    const size = jsonCharBytes(char)
+    if (used + size > maxBytes) break
+    used += size
+    end += char.length
+  }
+  return text.slice(0, end)
+}
+
+/** 兼容旧名：按线上字节截断（`maxBytes` 现在指 JSON 编码后的字节）。 */
+export const truncateToBytes = truncateToJsonBytes
+
+/**
+ * 从**尾部**按线上字节截断（system 自己就超预算时用：约束通常压在末尾）。
+ */
+export function tailToJsonBytes(text, maxBytes) {
+  if (!(maxBytes > 0)) return ''
+  if (jsonBytesOf(text) <= maxBytes) return text
+  let used = 0
+  let begin = text.length
+  for (let index = text.length - 1; index >= 0; index -= 1) {
+    const char = text[index]
+    // 代理对的后半：连同前半一起量。
+    const start = index > 0 && char >= '\udc00' && char <= '\udfff' ? index - 1 : index
+    const piece = text.slice(start, index + 1)
+    const size = jsonCharBytes(piece)
+    if (used + size > maxBytes) break
+    used += size
+    begin = start
+    index = start
+  }
+  return text.slice(begin)
+}
+
+/**
  * 把 DSH 的 `messages` 压成一条 prompt 文本。
  *
  * 为什么压：`new_prompt` 是"新一轮用户输入"，不是完整对话。DSH 每轮会把
@@ -267,84 +688,87 @@ export function fitPromptForUpstream(
  * 保留角色与工具痕迹——丢掉它们模型就看不懂上下文里的工具结果。但**不**
  * 伪装成多轮结构（那需要复用同一个上游会话，见 `prompt()` 的说明）。
  *
- * `options.maxBytes` 是消息体预算。上游一条消息只给 32 KB（见
- * `UPSTREAM_MESSAGE_LIMIT_BYTES`），而 DSH 的对话会无限长——所以超预算时的
- * 取舍顺序是**固定的**：系统提示（"你是谁、怎么说话"）优先，其次是最新的
- * 消息，最老的一侧先丢，并在中间留一条省略标记。
+ * **装不下时从最新的往回装**：上游 32 KiB 的硬限在那里，宁可丢掉最早的历史，
+ * 也不能整轮发不出去。system 消息优先保留（它是行为约束），但同样受预算约束。
  */
 export function messagesToPrompt(messages, options = {}) {
-  const maxBytes = options.maxBytes ?? Infinity
+  const maxBytes = Number.isFinite(options.maxBytes) ? options.maxBytes : MAX_PROMPT_BYTES
+  // 起名请求不是用户在说话：就地作答，别为了一句标题去上游开一个会话。
+  const title = detectSessionTitleRequest(messages)
+  if (title !== undefined) return title.prompt
   const rendered = []
   for (const message of messages ?? []) {
+    // 落在 user 角色上的插入项（技能目录、批处理提示、时间戳、压缩检查点）
+    // 是泄漏的主源，而它们混在历史里、量大（实测一次 22 KB + 8 KB），
+    // 还会把预算吃光，把用户真正说的那句挤出去。
+    if (isInjectedTurnText(message?.content)) continue
     const role = String(message?.role ?? 'user')
-    const text = contentToText(message?.content)
+    const raw = contentToText(message?.content)
+    // harness 的 system 里塞满了工具 schema 和压缩说明，原样转发会让上游
+    // 把脚手架当成用户的话（实测：用户只问「你是谁」，模型回「你这条消息
+    // 里只有一段工具类型定义」）。用户自己写的那部分要留着。
+    const text = role === 'system' || role === 'developer' ? sanitizeSystemText(raw) : raw
     if (text.length === 0) continue
-    rendered.push({ role, text })
+    rendered.push({ role, text: `${rolePrefixOf(role)}${text}` })
   }
-  if (rendered.length === 0) return ''
-  const joined = rendered.map(segmentText).join('\n\n')
-  if (Buffer.byteLength(joined, 'utf8') <= maxBytes) return joined
-  return fitSegments(rendered, maxBytes)
-}
+  const full = rendered.map((entry) => entry.text).join('\n\n')
+  // 口径是**线上字节**：这一段最终会进 JSON.stringify，转义后的字节才是上游
+  // 读缓冲真正看到的量。
+  if (jsonBytesOf(full) <= maxBytes) return full
 
-/** 一条消息在 prompt 里的样子：角色前缀 + 正文。 */
-function segmentText(segment) {
-  const { role, text } = segment
-  if (role === 'system' || role === 'developer') return text
-  if (role === 'assistant') return `Assistant: ${text}`
-  if (role === 'tool') return `Tool result: ${text}`
-  return text
-}
+  // 分隔符是 `'\n\n'` 两个换行：**线上是 4 字节**（每个换行转义成两字节），
+  // 不是 2。早前按 2 算，攒满预算时实际拼出来会多出几十字节——正好把
+  // 上游的 32 KiB 硬限顶破。
+  const SEP = jsonBytesOf('\n\n')
+  const noteCost = SEP + jsonBytesOf(PROMPT_TRUNCATION_NOTE)
+  const pinned = rendered.filter((entry) => entry.role === 'system' || entry.role === 'developer')
+  const rest = rendered.filter((entry) => entry.role !== 'system' && entry.role !== 'developer')
 
-const SEGMENT_SEPARATOR_BYTES = 2
+  const pinnedText = pinned.map((entry) => entry.text).join('\n\n')
+  const pinnedCost = pinnedText.length === 0 ? 0 : jsonBytesOf(pinnedText) + SEP
 
-/**
- * 超预算时的拼装：保住系统提示与最近的消息。
- *
- * 只在 `messagesToPrompt` 判定超预算后调用，所以这里可以放心地把"丢消息"
- * 当作正常路径——每一轮都可能丢，这是上游的硬限制，不是错误。
- */
-function fitSegments(rendered, maxBytes) {
-  const isSystem = (segment) => segment.role === 'system' || segment.role === 'developer'
-  const systems = rendered.filter(isSystem)
-  const others = rendered.filter((segment) => !isSystem(segment))
-
-  // 系统提示是"你是谁"，丢了整轮都会跑偏；但也给它一半的上限封顶，
-  // 否则一个超长的系统提示会把整段对话挤没。
-  let systemText = systems.map(segmentText).join('\n\n')
-  const systemCap = Math.floor(maxBytes * 0.5)
-  if (Buffer.byteLength(systemText, 'utf8') > systemCap) {
-    systemText = clipPromptText(systemText, systemCap).text
+  // system 自己就把预算吃光：只能截它，但保后半段（约束通常写在末尾，而且
+  // 认人设的段落反而在开头——这里选择留尾，因为越靠后越接近当前指令）。
+  if (pinnedCost + noteCost >= maxBytes) {
+    const room = Math.max(0, maxBytes - noteCost)
+    const tail = tailToJsonBytes(pinnedText, room)
+    return `${PROMPT_TRUNCATION_NOTE}\n\n${tail}`
   }
 
-  let remaining = Math.max(0, maxBytes - Buffer.byteLength(systemText, 'utf8')
-    - (systemText.length > 0 ? SEGMENT_SEPARATOR_BYTES : 0))
   const kept = []
-  let omitted = 0
-
-  for (let index = others.length - 1; index >= 0; index -= 1) {
-    const text = segmentText(others[index])
-    const size = Buffer.byteLength(text, 'utf8') + SEGMENT_SEPARATOR_BYTES
-    if (size <= remaining) {
-      kept.unshift(text)
-      remaining -= size
+  // `used` 始终等于"目前攒下的文本 + 它们之间的 \n\n 分隔符"的线上字节数，
+  // 这样每加一条前都能精确判断还装不装得下——早前把这笔账算漏了 3 字节的
+  // 省略号，结果渲染出来比预算多一点点，上游照样 1009。
+  let used = pinnedCost + noteCost
+  for (let index = rest.length - 1; index >= 0; index -= 1) {
+    const entry = rest[index]
+    const cost = jsonBytesOf(entry.text) + SEP
+    if (used + cost <= maxBytes) {
+      kept.push(entry.text)
+      used += cost
       continue
     }
-    // 最新的那条不能整条丢：宁可裁掉一半，也要让模型看到这一轮的要求。
-    if (kept.length === 0 && remaining > CLIP_MARKER_BYTES * 2) {
-      kept.unshift(clipPromptText(text, remaining - SEGMENT_SEPARATOR_BYTES).text)
-      omitted += index
-      remaining = 0
-      break
+    // 装不下的更老一条：整条丢弃（连同它更早的所有），**不要**把它截一半留下。
+    // 早前对谁都截一半，结果为了保住旧消息的开头，把最新那条的话挤掉了一半。
+    if (index !== rest.length - 1) break
+    // 最新的一条单独就装不下（典型：一个巨大的工具输出）：截断它，
+    // 保**头 60% + 尾 40%**。开头交代这是什么，结尾往往才是结论或诉求。
+    const ellipsis = '…'
+    const ellipsisBytes = jsonBytesOf(ellipsis)
+    const room = maxBytes - used - SEP - ellipsisBytes
+    if (room > 128) {
+      const headRoom = Math.floor(room * 0.6)
+      const tailRoom = room - headRoom
+      const clipped = `${truncateToJsonBytes(entry.text, headRoom)}${ellipsis}${tailToJsonBytes(entry.text, tailRoom)}`
+      kept.push(clipped)
+      used += jsonBytesOf(clipped) + SEP
     }
-    omitted += index + 1
     break
   }
+  kept.reverse()
 
-  const marker = omitted > 0
-    ? `[上游单条消息上限 ${Math.round(UPSTREAM_MESSAGE_LIMIT_BYTES / 1024)} KB：已省略较早的 ${omitted} 条消息，以下是剩余的最近上下文]`
-    : ''
-  return [systemText, marker, ...kept].filter((part) => part.length > 0).join('\n\n')
+  const head = pinnedText.length === 0 ? [] : [pinnedText]
+  return [...head, PROMPT_TRUNCATION_NOTE, ...kept].join('\n\n')
 }
 
 /** 把一个 content 数组/字符串折成纯文本。 */
@@ -426,6 +850,74 @@ export class QwenWorkAcpClient extends EventEmitter {
     this.nextId = 1
     this.connectInflight = undefined
     this.closed = false
+    /**
+     * 建会话的串行链。
+     *
+     * 上游对"同一用户同时只允许一次 session start"是硬约束：并发建会话时
+     * 后来的直接 409 `CONCURRENT_OPERATION`。实测三个 prompt 并发 → 一个
+     * 成功、两个在 0.4–0.7 秒内 409。DSH 侧可能同时有多个请求在飞（用户
+     * 连发、或者桥在做 selftest），所以在**本进程内**把它们排成队，而不是
+     * 指望上游放宽。
+     *
+     * 只串行"建会话"这一步：建完之后 join/prompt 是各自会话上的独立事件，
+     * 再串行会让并发对话退化成串行。
+     */
+    this.sessionStartChain = Promise.resolve()
+    /**
+     * 整轮对话的串行链。
+     *
+     * 上游是**按用户单轮**的模型：同一条 WebSocket 上并发跑两个会话，第二个
+     * `join`/`new_prompt` 会把连接搞死（实测三个并发 → 两个 STREAM_CLOSED、
+     * 一个成功）。这不是"我们没排队"的问题，而是上游根本不支持同一用户
+     * 并行两轮对话。所以在客户端把它们排成队：后来的请求等前一轮结束。
+     *
+     * 排队发生在**整轮**上而不是只排队建会话——只排建会话时，两个会话仍会
+     * 同时处于 running，上游照样关连接。
+     */
+    this.turnChain = Promise.resolve()
+    /** 409 退避的基准间隔；测试注入 1ms 免得真等十秒。 */
+    this.sessionBusyBackoffMs = options.sessionBusyBackoffMs ?? SESSION_BUSY_BACKOFF_MS
+  }
+
+  /**
+   * 在"一整轮对话"上加锁。
+   *
+   * 返回 release 函数；调用方必须放在 `finally` 里。用 promise 链而不是布尔
+   * 锁：链天然按调用顺序排队，且前一段失败不影响后面的。
+   */
+  async acquireTurnSlot(signal) {
+    const previous = this.turnChain
+    let release
+    this.turnChain = new Promise((resolve) => { release = resolve })
+    try {
+      await previous.catch(() => {})
+    } catch {
+      // 上一轮的失败与这一轮无关。
+    }
+    if (signal?.aborted) {
+      release()
+      throw new AcpError('aborted', 'ABORTED')
+    }
+    return release
+  }
+
+  /**
+   * 在"建会话"这一个动作上加锁。
+   *
+   * 用 promise 链而不是布尔锁：链天然按调用顺序排队，且每段失败都不影响
+   * 后面的（`finally` 里只推进链条，不吞异常）。
+   */
+  async withSessionStartSlot(signal, run) {
+    const previous = this.sessionStartChain
+    let release
+    this.sessionStartChain = new Promise((resolve) => { release = resolve })
+    try {
+      await previous.catch(() => {})
+      if (signal?.aborted) throw new AcpError('aborted', 'ABORTED')
+      return await run()
+    } finally {
+      release()
+    }
   }
 
   /** 认证头。实测上游要 Bearer，不是 Cookie。 */
@@ -636,6 +1128,41 @@ export class QwenWorkAcpClient extends EventEmitter {
     })
   }
 
+  /**
+   * 拉上游**真正接受**的模型清单。
+   *
+   * 上游没有"列出模型"的端点（八个候选路径全 404），但建会话接口会把
+   * 合法清单塞进**错误**里：传一个非法 `mode` 返回
+   *
+   *   422 {"code":"MODE_UNAVAILABLE","detail":{"allowed":["flash","pro",…]}}
+   *
+   * 这个探测不产生残留会话（实测前后会话数不变），而且和真正建会话走同一
+   * 把锁，不会跟正常请求抢 session start 配额。
+   */
+  async fetchModeCatalog(signal) {
+    const authorization = this.authorization()
+    const response = await this.withSessionStartSlot(signal, () => fetch(new URL(QWENWORK_SESSIONS_PATH, this.restOrigin), {
+      method: 'POST',
+      headers: {
+        Authorization: authorization,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        Origin: this.restOrigin,
+        Referer: `${this.restOrigin}/`,
+        'User-Agent': userAgent(),
+      },
+      body: JSON.stringify({ mode: CATALOG_PROBE_MODE }),
+      signal,
+    }))
+    const text = await response.text().catch(() => '')
+    const allowed = modesFromProbeBody(text)
+    if (allowed.length > 0) return allowed
+    throw new AcpError(
+      `qwenwork: could not read the model catalog (HTTP ${response.status})${text.length === 0 ? '' : `: ${text.slice(0, 200)}`}`,
+      'CATALOG_UNAVAILABLE',
+    )
+  }
+
   /** 发一个**不带 id** 的通知（不等响应）。 */
   async notify(method, params) {
     const socket = await this.ensureConnected()
@@ -658,9 +1185,17 @@ export class QwenWorkAcpClient extends EventEmitter {
    * `_meta` 里那个 `{"mode":"flash"}` 是上游自己写的（`extra_data.mode`），
    * 不传也可以——所以这里只发一个最小 body，不猜上游的内部字段。
    */
-  async createSession(signal) {
+  async createSession(signal, mode) {
     const authorization = this.authorization()
-    const response = await fetch(new URL(QWENWORK_SESSIONS_PATH, this.restOrigin), {
+    // `mode` 是**模型选择器**：上游把模型档位放在会话的 `extra_data.mode` 上，
+    // 建会话时传什么就是什么（实测 `{"mode":"glm-5.3-flash"}` → 201 且
+    // `extra_data.mode` 原样回写；不传则上游塞默认 `flash`）。
+    //
+    // 同一个用户同时只能有**一次** session start（并发会 409
+    // `CONCURRENT_OPERATION: Already handling session start request for this user`），
+    // 所以建会话这一段在本进程内串行化，见 `withSessionStartSlot`。
+    const requestBody = typeof mode === 'string' && mode.length > 0 ? { mode } : {}
+    const post = () => this.withSessionStartSlot(signal, () => fetch(new URL(QWENWORK_SESSIONS_PATH, this.restOrigin), {
       method: 'POST',
       headers: {
         Authorization: authorization,
@@ -670,18 +1205,43 @@ export class QwenWorkAcpClient extends EventEmitter {
         Referer: `${this.restOrigin}/`,
         'User-Agent': userAgent(),
       },
-      body: JSON.stringify({}),
+      body: JSON.stringify(requestBody),
       signal,
-    })
+    }))
+
+    /**
+     * 409 要**退避重试**，不能当失败。
+     *
+     * 实测：本进程内串行化只挡住了自己发的请求，但上游那把锁是**按用户**
+     * 的，且不只在"建会话"时持有——真机测下来一次正常对话开始后的头几秒
+     * 里，另一个建会话请求仍然 409，直到约 4 秒后才放行。所以外部还有
+     * 别的持有者（另一个 DSH 窗口、桌面端本体、上一次请求的收尾）。
+     *
+     * 退避总时长控制在十几秒内：上游一轮对话本身就要 13–16 秒，用户感知
+     * 到的是"排队"，而不是卡死。
+     */
+    let response = await post()
+    let text = response.ok ? '' : await response.text().catch(() => '')
+    for (let attempt = 0; response.status === 409 && attempt < SESSION_BUSY_RETRIES; attempt += 1) {
+      if (signal?.aborted) throw new AcpError('aborted', 'ABORTED')
+      await sleep(this.sessionBusyBackoffMs * (attempt + 1), signal)
+      response = await post()
+      text = response.ok ? '' : await response.text().catch(() => '')
+    }
     if (!response.ok) {
-      const text = await response.text().catch(() => '')
+      const credentialProblem = response.status === 401 || response.status === 403
+      // 409 = 同一用户已有一个 session start 在飞。重试过仍失败才报出来，
+      // 单独给个 code 让上层能区分"忙"与"配置错"。
+      const code = credentialProblem
+        ? 'MISSING_CREDENTIAL'
+        : (response.status === 409 ? 'SESSION_BUSY' : 'SESSION_CREATE_FAILED')
       throw new AcpError(
         `qwenwork: could not create a chat session (HTTP ${response.status})${text.length === 0 ? '' : `: ${text.slice(0, 200)}`}`,
-        response.status === 401 || response.status === 403 ? 'MISSING_CREDENTIAL' : 'SESSION_CREATE_FAILED',
+        code,
       )
     }
-    const body = await response.json().catch(() => undefined)
-    const sessionId = body?.id ?? body?.sessionId ?? body?.data?.id
+    const payload = await response.json().catch(() => undefined)
+    const sessionId = payload?.id ?? payload?.sessionId ?? payload?.data?.id
     if (typeof sessionId !== 'string' || sessionId.length === 0) {
       throw new AcpError('qwenwork: the session endpoint returned no id', 'BAD_UPSTREAM_RESPONSE')
     }
@@ -752,7 +1312,24 @@ export class QwenWorkAcpClient extends EventEmitter {
    */
   async *prompt(text, options = {}) {
     const { signal } = options
-    const sessionId = await this.createSession(signal)
+    // 整轮串行：上游按用户只支持一次对话在飞，并发会让连接被关掉。
+    const release = await this.acquireTurnSlot(signal)
+    try {
+      yield* this.runTurn(text, options)
+    } finally {
+      release()
+    }
+  }
+
+  /**
+   * 真正跑一轮：建会话 → join → new_prompt → 消费增量。
+   *
+   * 单独拆出来是为了让 `prompt` 只负责排队。**不要**直接调它——绕过了
+   * 整轮锁，并发时会和别的轮次抢同一条连接。
+   */
+  async *runTurn(text, options = {}) {
+    const { signal, mode } = options
+    const sessionId = await this.createSession(signal, mode)
     const queue = createUpdateQueue(this, sessionId)
 
     /**

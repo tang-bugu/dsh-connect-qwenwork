@@ -52,7 +52,7 @@ import z from '@deepseek-ai/schemastery'
 
 import { diagnoseDesktop, discoverCredentials, readCredential, looksLikeJwt } from './desktop-auth.js'
 import { QwenWorkAcpClient } from './acp.js'
-import { FALLBACK_MODELS, startBridge } from './bridge.js'
+import { FALLBACK_MODELS, modelsFromModes, startBridge } from './bridge.js'
 
 // ── 模块级自检 ──────────────────────────────────────────────────
 // 这一段在**模块被加载时**就执行（早于任何 export 被使用、早于 apply 被调用）。
@@ -285,7 +285,9 @@ export function apply(ctx, config) {
         log,
         resolveInventory: () => state.catalog,
         resolveInventorySync: () => state.catalog,
-        stream: ({ prompt, modelId, signal }) => client.prompt(prompt, { signal }),
+        // `modelId` 必须透传：上游用会话的 `mode` 字段选模型，丢掉它
+        // 等于用户选什么都跑同一个默认档。
+        stream: ({ prompt, modelId, signal }) => client.prompt(prompt, { mode: modelId, signal }),
       })
       state.bridge = bridge
       state.lastError = undefined
@@ -305,17 +307,33 @@ export function apply(ctx, config) {
   /**
    * 刷新模型目录。
    *
-   * ACP 没有"列出模型"的标准方法，所以这里**只在拿到目录时更新**，
-   * 拿不到就保留回落目录。宁可给四个文档档位，也不编一批看起来很像
-   * 真模型 id 的字符串——后者会让用户选到一个永远 404 的模型。
+   * 上游没有"列出模型"的 REST 端点，但**建会话接口的报错里带着完整清单**
+   * （传非法 `mode` → 422 + `detail.allowed`），见 `fetchModeCatalog`。
+   * 所以这里是真的会联网的：拿到就覆盖目录，拿不到就退回静态清单。
+   *
+   * 失败**不抛**给调用方：目录是锦上添花，断网时模型选择器不该整片空白。
    */
   const refreshCatalog = async () => {
     const current = value()
+    if (state.client === undefined) {
+      if (state.catalog.length === 0) state.catalog = [...FALLBACK_MODELS]
+      return state.catalog
+    }
     if (current.allowFallbackCatalog === false && state.catalog.length === 0) {
       state.catalog = []
       return state.catalog
     }
-    if (state.catalog.length === 0) state.catalog = [...FALLBACK_MODELS]
+    try {
+      const modes = await state.client.fetchModeCatalog()
+      const models = modelsFromModes(modes)
+      if (models.length > 0) {
+        state.catalog = models
+        log(`catalog refreshed: ${models.length} models from upstream`)
+      }
+    } catch (error) {
+      log('catalog refresh fell back to the static list', error)
+      if (state.catalog.length === 0) state.catalog = [...FALLBACK_MODELS]
+    }
     return state.catalog
   }
 

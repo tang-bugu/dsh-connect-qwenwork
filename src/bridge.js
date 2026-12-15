@@ -27,21 +27,25 @@ import { randomBytes, timingSafeEqual } from 'node:crypto'
 
 import {
   AcpError,
+  detectSessionTitleRequest,
   finishReasonOf,
+  MAX_PROMPT_BYTES,
+  PROMPT_TRUNCATION_NOTE,
   QwenWorkAcpClient,
   messagesToPrompt,
-  UPSTREAM_MESSAGE_LIMIT_BYTES,
+  systemScaffoldingNote,
 } from './acp.js'
 
 /**
- * 拼 prompt 时的字节预算。
+ * 拼 prompt 时的字节预算（沿用 `acp.js` 的线上字节口径）。
  *
- * 上游一条消息只收 32 KB（实测，见 `UPSTREAM_MESSAGE_LIMIT_BYTES`）。这里再
- * 提前留出 2 KB 给 JSON-RPC 外壳、sessionId 与转义，让 `acp.js` 的兜底几乎
- * 不会触发——真正裁消息的逻辑放在 `messagesToPrompt` 里，因为它知道哪条是
- * 系统提示、哪条最新，能按"系统提示 + 最近上下文"的顺序丢。
+ * 上游一条消息只收 32 KB（`UPSTREAM_MESSAGE_LIMIT_BYTES`），但真正决定成败的
+ * 是 **JSON 转义后** 的帧长度：`MAX_FRAME_BYTES` 是从实测"能发出去的最大帧"
+ * 反推的安全线，`PROMPT_FRAME_OVERHEAD_BYTES` 是空 `new_prompt` 信封本身的
+ * 开销。两者相减就是纯文本能占的字节数，`messagesToPrompt` 与这里的兜底
+ * 共用同一个数值，免得两处口径漂移。
  */
-export const PROMPT_BUDGET_BYTES = UPSTREAM_MESSAGE_LIMIT_BYTES - 2 * 1024
+export const PROMPT_BUDGET_BYTES = MAX_PROMPT_BYTES
 
 /** 桥只监听这个地址。改成 `0.0.0.0` 会把用户的登录态暴露给局域网。 */
 export const BIND_ADDRESS = '127.0.0.1'
@@ -50,52 +54,196 @@ export const BIND_ADDRESS = '127.0.0.1'
 export const HEARTBEAT_MS = 15000
 
 /**
- * 千问办公的模型目录。
+ * 千问办公的模型目录 —— 上游**真正接受**的 `mode` 值。
  *
- * 来自官方文档（`docs.qwenwork.cn/features/model-selection`，2026-10-22 读取）：
- * 选择器提供 **高级 / 基础 / 经济 / Qwen3.8-Max** 四档。注意这是**档位**
- * 而不是模型 id：文档明确说"模型列表会持续更新……替换或下线旧模型"，所以
- * 上游真正接受的 id 不能从文档静态推出。
+ * ## 怎么得到的（实测，2026-12-04）
  *
- * 这就是为什么 `refreshCatalog()` 存在（走 `session/list_models` 或
- * `session/new` 的响应），并把这四档当作**离线回落**：网关联通性差时
- * 至少还有可选项，而不是模型选择器一片空白。`source` 字段标明每条来自
- * 文档还是来自上游，免得把静态猜测当成实测。
+ * 上游没有"列出模型"的 REST 端点（试过 `/api/chat-models`、`/api/models`、
+ * `/api/v1/models`、`/api/chat/config` 等八个路径，全 404）。真正的清单藏在
+ * **建会话接口的报错里**：`POST /api/chat-sessions` 传一个非法 `mode` 会返回
+ *
+ *   422 {"code":"MODE_UNAVAILABLE","detail":{"allowed":[...15 个 mode...]}}
+ *
+ * 也就是说 `mode` 就是模型选择器，`allowed` 就是完整清单。这个探测**不留
+ * 残留会话**（前后会话数不变），所以 `refreshCatalog()` 直接用它。
+ *
+ * ## 为什么叫 `mode` 而不是 `model`
+ *
+ * 上游会话对象里这个字段落在 `extra_data.mode`。实测：传 `{"model":...}` /
+ * `{"model_id":...}` / `{"extra_data":{"mode":...}}` 都会被**忽略**且仍返回
+ * 201（默认 `flash`），只有顶层 `mode` 生效。
+ *
+ * ## 这份清单是**离线回落**
+ *
+ * 联通时 `refreshCatalog()` 会用上游返回的 `allowed` 覆盖它。留这份静态副本
+ * 是为了在拿不到目录时（未登录、断网、上游改接口）模型选择器不是一片空白。
+ * `source` 标明每条来自上游实测还是静态回落，免得把猜测当事实。
+ *
+ * 上下文窗口与 maxTokens 上游不返回，按各家的常见规格保守填；它们只影响
+ * DSH 的预算估算，不影响上游行为。
  */
 export const FALLBACK_MODELS = Object.freeze([
   {
-    id: 'advanced',
-    name: '高级（Advanced）',
+    id: 'flash',
+    name: '标准',
+    description: '日常任务：问答、格式转换、文案润色、信息查询',
+    contextWindow: 131072,
+    maxTokens: 16384,
+    source: 'upstream-mode',
+  },
+  {
+    id: 'pro',
+    name: '高级',
     description: '面向复杂任务的顶级性能：复杂分析、多步骤任务、研究报告、创意写作',
     contextWindow: 200000,
     maxTokens: 32768,
-    source: 'documented-tier',
+    source: 'upstream-mode',
   },
   {
-    id: 'basic',
-    name: '基础（Basic）',
-    description: '智能高效，适合日常任务：简单问答、文件格式转换、文案润色、信息查询',
-    contextWindow: 200000,
-    maxTokens: 32768,
-    source: 'documented-tier',
-  },
-  {
-    id: 'economy',
-    name: '经济（Economy）',
-    description: '经济实惠，适合简单任务：简单翻译、文本提取、格式整理、基础问答',
+    id: 'qwen3.8-flash',
+    name: 'Qwen 3.8 Flash',
+    description: '快速档通义千问，低延迟对话与轻量任务',
     contextWindow: 131072,
     maxTokens: 16384,
-    source: 'documented-tier',
+    source: 'upstream-mode',
   },
   {
-    id: 'qwen3.8-max',
-    name: 'Qwen3.8-Max',
-    description: '最强通义千问，具备进阶推理能力；对生成质量要求极高的长文创作',
+    id: 'qwen3.8-max-preview',
+    name: 'Qwen 3.8 Max（预览）',
+    description: '最强通义千问，进阶推理；长文创作与高难度分析',
     contextWindow: 1000000,
     maxTokens: 65536,
-    source: 'documented-tier',
+    source: 'upstream-mode',
+  },
+  {
+    id: 'qwen4-max',
+    name: 'Qwen 4-Max',
+    description: '新一代通义千问旗舰，超长上下文与复杂推理',
+    contextWindow: 1000000,
+    maxTokens: 65536,
+    source: 'upstream-mode',
+  },
+  {
+    id: 'glm-5.4',
+    name: 'GLM 5.4',
+    description: '智谱最新旗舰，中文理解与工具调用见长',
+    contextWindow: 200000,
+    maxTokens: 32768,
+    source: 'upstream-mode',
+  },
+  {
+    id: 'glm-5.3',
+    name: 'GLM 5.3',
+    description: '智谱旗舰，综合能力强，适合长文与复杂任务',
+    contextWindow: 200000,
+    maxTokens: 32768,
+    source: 'upstream-mode',
+  },
+  {
+    id: 'glm-5.3-flash',
+    name: 'GLM 5.3 Flash',
+    description: '智谱快速档，成本低、响应快',
+    contextWindow: 131072,
+    maxTokens: 16384,
+    source: 'upstream-mode',
+  },
+  {
+    id: 'deepseek-v4-pro',
+    name: 'DeepSeek V4 Pro',
+    description: '深度求索旗舰，代码与推理强项',
+    contextWindow: 200000,
+    maxTokens: 32768,
+    source: 'upstream-mode',
+  },
+  {
+    id: 'deepseek-flash',
+    name: 'DeepSeek V4.1 Flash',
+    description: '深度求索快速档，低延迟、低成本',
+    contextWindow: 131072,
+    maxTokens: 16384,
+    source: 'upstream-mode',
+  },
+  {
+    id: 'minimax-m4',
+    name: 'MiniMax M4',
+    description: 'MiniMax 旗舰，长上下文与多轮对话',
+    contextWindow: 200000,
+    maxTokens: 32768,
+    source: 'upstream-mode',
+  },
+  {
+    id: 'minimax-m3.1-flash',
+    name: 'MiniMax 3.1 Flash',
+    description: 'MiniMax 快速档，适合高频轻量任务',
+    contextWindow: 131072,
+    maxTokens: 16384,
+    source: 'upstream-mode',
+  },
+  {
+    id: 'kimi-k3.1-pro',
+    name: 'Kimi K3.1 Pro',
+    description: '月之暗面旗舰，超长文本与检索型任务',
+    contextWindow: 256000,
+    maxTokens: 32768,
+    source: 'upstream-mode',
+  },
+  {
+    id: 'step-5',
+    name: 'Step 5（预览）',
+    description: '阶跃星辰预览模型，多模态理解与推理',
+    contextWindow: 200000,
+    maxTokens: 32768,
+    source: 'upstream-mode',
+  },
+  {
+    id: 'ling-3.1-flash',
+    name: 'Ling 3.1 Flash',
+    description: '蚂蚁百灵快速档，中文任务性价比高',
+    contextWindow: 131072,
+    maxTokens: 16384,
+    source: 'upstream-mode',
   },
 ])
+
+/** 已知 mode 的静态元数据，按 id 索引；未知 mode 走保守默认值。 */
+const MODE_METADATA = new Map(FALLBACK_MODELS.map((model) => [model.id, model]))
+
+/** 上游新加了我们还不认识的档位时用的保守规格。 */
+const UNKNOWN_MODE_METADATA = Object.freeze({ contextWindow: 131072, maxTokens: 16384 })
+
+/**
+ * 把上游返回的 `mode` 列表变成模型目录。
+ *
+ * **必须保持上游顺序**：`defaultModelId()` 取第一项，而这个顺序是上游自己的
+ * 推荐顺序（`flash` 打头）。
+ *
+ * 未知 mode 也要保留——它可能正是上游刚上线的模型，把它滤掉等于让用户
+ * 看不到新模型。规格用保守默认值，只影响 DSH 侧的预算估算。
+ */
+export function modelsFromModes(modes) {
+  const out = []
+  const seen = new Set()
+  for (const raw of modes ?? []) {
+    if (typeof raw !== 'string') continue
+    const id = raw.trim()
+    if (id.length === 0 || seen.has(id)) continue
+    seen.add(id)
+    const known = MODE_METADATA.get(id)
+    if (known !== undefined) {
+      out.push(known)
+      continue
+    }
+    out.push({
+      id,
+      name: id,
+      description: '千问办公上游提供的模型档位',
+      contextWindow: UNKNOWN_MODE_METADATA.contextWindow,
+      maxTokens: UNKNOWN_MODE_METADATA.maxTokens,
+      source: 'upstream-mode',
+    })
+  }
+  return out
+}
 
 /**
  * 桥的对外身份。
@@ -318,18 +466,39 @@ async function readJsonBody(request) {
  */
 async function handleCompletions(request, response, body, context) {
   const messages = Array.isArray(body.messages) ? body.messages : []
-  const prompt = messagesToPrompt(messages, { maxBytes: PROMPT_BUDGET_BYTES })
+  const model = typeof body.model === 'string' && body.model.length > 0 ? body.model : defaultModelId(context)
+  const stream = body.stream === true
+  const id = `chatcmpl-${randomBytes(12).toString('hex')}`
+  const created = Math.floor(Date.now() / 1000)
+
+  // 起名请求不是用户在对话：它只是要一句标题，却会真的在上游开一个会话
+  // （实测 /api/chat-sessions 里 575/576/581 字符各一条）。就地答掉，
+  // 但留一条日志——上游每多一个会话都是用户的配额，静默处理查不出账。
+  const titleRequest = detectSessionTitleRequest(messages)
+  if (titleRequest !== undefined) {
+    context.log?.('qwenwork bridge: answered a session-title request locally (no upstream session)')
+    writeLocalCompletion(response, titleRequest.prompt, { id, created, model }, stream)
+    return
+  }
+
+  const prompt = messagesToPrompt(messages)
+  // 剥掉了多少脚手架要能从日志里看见：剥过头会把用户自己的指令一起吞掉，
+  // 那时候模型会答非所问，而 prompt 本身看起来完全正常。
+  const scaffolding = systemScaffoldingNote(messages)
+  if (scaffolding !== undefined) context.log?.(`qwenwork bridge: ${scaffolding}`)
+  // 截断是静默的、且会让模型看不到早期上下文，出事时必须能从日志里看出来。
+  if (prompt.includes(PROMPT_TRUNCATION_NOTE)) {
+    context.log?.(
+      `qwenwork bridge: prompt trimmed to ${Buffer.byteLength(prompt, 'utf8')} bytes `
+      + '(upstream closes the socket at 32 KiB)',
+    )
+  }
   if (prompt.trim().length === 0) {
     writeJson(response, 400, {
       error: { message: 'no user-visible text in messages', type: 'invalid_request_error' },
     })
     return
   }
-
-  const model = typeof body.model === 'string' && body.model.length > 0 ? body.model : defaultModelId(context)
-  const stream = body.stream === true
-  const id = `chatcmpl-${randomBytes(12).toString('hex')}`
-  const created = Math.floor(Date.now() / 1000)
 
   // 客户端断开（DSH 取消、用户按停止）时必须让上游也停，否则会继续
   // 消耗用户的积分。`AbortController` 挂在 response 的 close 上。
@@ -350,6 +519,41 @@ async function handleCompletions(request, response, body, context) {
     return
   }
   await writeStreamingCompletion(response, upstream, { id, created, model })
+}
+
+/**
+ * 本地作答（不走上游）：起名请求用它。
+ *
+ * 两种出口都要覆盖，因为 DSH 起标题时用的是流式——只写非流式的话请求会
+ * 卡在那儿等一个永远不来的 SSE。
+ */
+export function writeLocalCompletion(response, content, meta, stream) {
+  if (!stream) {
+    writeJson(response, 200, {
+      id: meta.id,
+      object: 'chat.completion',
+      created: meta.created,
+      model: meta.model,
+      choices: [{ index: 0, message: { role: 'assistant', content }, finish_reason: 'stop' }],
+    })
+    return
+  }
+  response.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-transform',
+    Connection: 'keep-alive',
+    'X-Accel-Buffering': 'no',
+  })
+  const base = { id: meta.id, object: 'chat.completion.chunk', created: meta.created, model: meta.model }
+  const chunk = (delta, finishReason) => `data: ${JSON.stringify({
+    ...base,
+    choices: [{ index: 0, delta, finish_reason: finishReason ?? null }],
+  })}\n\n`
+  response.write(chunk({ role: 'assistant' }))
+  response.write(chunk({ content }))
+  response.write(chunk({}, 'stop'))
+  response.write('data: [DONE]\n\n')
+  response.end()
 }
 
 /** 非流式：攒齐再回。`usage` 只在真的收到时才写，不编数字。 */
@@ -510,7 +714,7 @@ export function createUpstream(options) {
   const client = new QwenWorkAcpClient(options)
   return {
     client,
-    stream: ({ prompt, modelId, signal }) => client.prompt(prompt, { modelId, signal }),
+    stream: ({ prompt, modelId, signal }) => client.prompt(prompt, { mode: modelId, signal }),
     inventory: () => FALLBACK_MODELS,
     close: () => client.close(),
   }

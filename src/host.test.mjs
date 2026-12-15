@@ -41,6 +41,7 @@ async function runTests() {
     apply, name, inject, settingsNamespaceOf, Config, QWENWORK_PROVIDER,
     QWENWORK_RESTART_PATH, QWENWORK_RELOAD_PATH, QWENWORK_STATUS_PATH, QWENWORK_STREAM_IDLE_TIMEOUT_MS, isSameOriginRequest,
   } = await import('./index.js')
+  const { FALLBACK_MODELS } = await import('./bridge.js')
 
   const results = []
   let failures = 0
@@ -251,12 +252,15 @@ await test('apply() registers model discovery under the same namespace', async (
   })
 })
 
-await test('model discovery returns the documented fallback catalog', async () => {
+await test('model discovery returns the upstream mode catalog', async () => {
   await withPlugin({}, async ({ registered }) => {
     const models = await registered.discovery[0].discover({ provider: QWENWORK_PROVIDER })
-    assert.ok(models.length >= 4)
+    // 这 15 个 mode 是上游 `POST /api/chat-sessions` 报错体里的 `detail.allowed`
+    // 原样抄下来的（2026-12-04 实测）。测试环境没有凭证，取不到在线目录，
+    // 所以走的正是"静态回落"这条路——这里钉的就是那份回落清单不能退化。
+    assert.equal(models.length, FALLBACK_MODELS.length)
     const ids = models.map((model) => model.id)
-    for (const expected of ['advanced', 'basic', 'economy', 'qwen3.8-max']) {
+    for (const expected of ['flash', 'pro', 'glm-5.3-flash', 'qwen4-max', 'kimi-k3.1-pro']) {
       assert.ok(ids.includes(expected), `expected ${expected} in ${ids.join(',')}`)
     }
     assert.ok(models.every((model) => model.contextWindow > 0 && model.maxTokens > 0))
@@ -491,6 +495,31 @@ await test('the reload route answers 202 first and then recomposes the profile',
     await new Promise((resolve) => setTimeout(resolve, 500))
     assert.deepEqual(calls, ['runExclusive', 'reconcileProfile'])
   }, { hmr })
+})
+/**
+ * 这条是真实故障的回归锁（v0.1.2 之前的 "跑不起来"）。
+ *
+ * 宿主的 `PiAiAdapter.streamWithSnapshot` 会把 `profile.streamIdleTimeoutMs`
+ * 原样交给 dsh-timeout 的 `idleWatchdog`，而它内部的 `assertTimerDelay` 对
+ * `undefined` 立刻抛错——**在发请求之前**就把流打死。表现是选到千问模型后
+ * 0 毫秒失败、报 `idleWatchdog timeoutMs must be a positive finite number`，
+ * 看起来像"插件没反应"，其实是装配层少了一个数字。
+ *
+ * 断言直接读插件交给 `PiAiAdapter` 的那个 profile 对象，而不是读插件自己
+ * 的常量：常量存在、profile 上忘了填，正是当初的错法。
+ */
+await test('every provider profile carries a usable streamIdleTimeoutMs', async () => {
+  await withPlugin({}, async ({ registered }) => {
+    const adapter = registered.adapters[0].adapter
+    const profiles = adapter.config.profiles()
+    const profile = profiles.get(QWENWORK_PROVIDER)
+    assert.ok(profile !== undefined, 'the qwenwork profile must be present')
+    const value = profile.streamIdleTimeoutMs
+    assert.ok(Number.isFinite(value), `streamIdleTimeoutMs must be finite, got ${value}`)
+    assert.ok(value > 0, `streamIdleTimeoutMs must be positive, got ${value}`)
+    // 宿主的 MAX_TIMER_DELAY_MS；超过它同样会被 assertTimerDelay 拒绝。
+    assert.ok(value <= 2147483647, `streamIdleTimeoutMs must not exceed the timer ceiling, got ${value}`)
+  })
 })
 
 /* ------------------------------------------------------------------ */
