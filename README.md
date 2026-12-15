@@ -354,11 +354,18 @@ npx dsh-connect-qwenwork status        # 只读，不联网
 - **空回合由超时兜底。** 上游若只回一条 `idle` 而没有正文，本轮要等到 idle
   超时才收尾（这是"上一轮遗留的 idle"与"这一轮真的空回复"在消息层面无法
   区分所致）。
-- **工具在千问办公的远程沙箱里执行，不在本地。** 模型写出的文件落在上游
-  沙箱的 `/workspace/<session>/...`，不会出现在本机目录；上游的
-  `session/request_permission` 一律被拒绝（本插件不把本地工具暴露给上游）。
-  为了让过程可见，`tool_call` / `tool_call_update` 会以 `[调用工具] ...` 的
-  文本形式出现在回复里。若需要在本机创建文件，请使用 DSH 自己的本地工具。
+- **工具：远程沙箱 + 可选的本地工具桥接。** 千问办公自己的工具在远程沙箱里
+  执行，写出的文件落在上游 `/workspace/<session>/...`，不会出现在本机目录。
+  上游的 `session/request_permission` 一律被拒绝（本插件不把本地工具暴露给
+  上游的远程沙箱），`tool_call` / `tool_call_update` 以 `[调用工具] ...` 文本
+  形式透传到回复里。
+- **本地工具协议（默认启用，需客户端传入 `tools` 字段）。** DSH 的本地工具
+  定义会渲染成一段 `[本地工具协议]` 文本随 prompt 发给上游；模型想调用本地
+  工具时输出 `[[LOCAL_TOOL_CALL]]{...}[[/LOCAL_TOOL_CALL]]` 块，桥把它解析成
+  OpenAI `tool_calls`（流式为增量 delta，`finish_reason: "tool_calls"`）交回
+  DSH。**执行与审批完全在 DSH 本地完成**，桥只做协议翻译、从不执行工具；
+  结果以 `Tool result (<name>)` 形式回到下一轮 prompt。若上游没有按协议输出，
+  模型仍只在自己的远程沙箱里工作。
 
 ---
 
@@ -370,6 +377,7 @@ npx dsh-connect-qwenwork status        # 只读，不联网
 | `src/desktop-auth.js` | 读 `auth-v2.dat`（DPAPI → os_crypt → AES-GCM → JWT） |
 | `src/auth.js` | 旧的 Cookie 发现/解密层，保留供诊断对照 |
 | `src/acp.js` | 会话客户端：控制信封、`join`/`new_prompt`、事件归一化 |
+| `src/local-tools.js` | 本地工具协议：渲染工具表、增量解析调用块 |
 | `src/bridge.js` | 回环 HTTP 桥（OpenAI 兼容 → 会话协议） |
 | `src/wsclient.js` | 无依赖的 RFC 6455 WebSocket 客户端（需要自定义握手头） |
 | `src/sqlite.js` | 无依赖的只读 SQLite 读取器（供 `auth.js` 用） |

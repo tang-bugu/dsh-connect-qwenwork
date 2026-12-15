@@ -357,10 +357,45 @@ export const MAX_PROMPT_BYTES = MAX_FRAME_BYTES - PROMPT_FRAME_OVERHEAD_BYTES
 export const PROMPT_TRUNCATION_NOTE = '[上下文过长，较早的内容已省略]'
 
 /** 各角色在 prompt 里的前缀；算预算时一起算进去。 */
-function rolePrefixOf(role) {
+function rolePrefixOf(role, message) {
   if (role === 'assistant') return 'Assistant: '
-  if (role === 'tool') return 'Tool result: '
+  if (role === 'tool') {
+    // OpenAI 的 Tool 消息用 name / tool_call_id 指回是哪次调用；带上它，
+    // 模型才分得清多条工具结果分别属于哪次调用。
+    const name = typeof message?.name === 'string' ? message.name.trim() : ''
+    const id = typeof message?.tool_call_id === 'string' ? message.tool_call_id.trim() : ''
+    const label = name.length > 0 ? name : id
+    return label.length > 0 ? `Tool result (${label}): ` : 'Tool result: '
+  }
   return ''
+}
+
+/**
+ * 把 OpenAI 的 `tool_calls` 渲染成文本。
+ *
+ * OpenAI 协议把 assistant 的工具调用放在独立的 `tool_calls` 字段里，而不是
+ * content 数组；`contentToText` 只认 Anthropic 式的 `tool_use` 块。不单独
+ * 处理的话，上一轮的调用历史会在 prompt 里消失，模型看到孤零零一条
+ * `Tool result: ...` 却不知道它来自哪次调用。
+ */
+function openAiToolCallsText(toolCalls) {
+  if (!Array.isArray(toolCalls)) return ''
+  const out = []
+  for (const call of toolCalls) {
+    if (call === null || typeof call !== 'object') continue
+    const fn = call.function !== null && typeof call.function === 'object' ? call.function : call
+    const name = typeof fn.name === 'string' ? fn.name : ''
+    let args = fn.arguments
+    if (typeof args === 'string') {
+      try {
+        args = JSON.parse(args)
+      } catch {
+        // 参数不是合法 JSON：原样保留，至少让模型看到调用意图。
+      }
+    }
+    out.push(`[tool call ${name}] ${stringify(args ?? {})}`)
+  }
+  return out.join('\n')
 }
 
 /**
@@ -708,8 +743,11 @@ export function messagesToPrompt(messages, options = {}) {
     // 把脚手架当成用户的话（实测：用户只问「你是谁」，模型回「你这条消息
     // 里只有一段工具类型定义」）。用户自己写的那部分要留着。
     const text = role === 'system' || role === 'developer' ? sanitizeSystemText(raw) : raw
-    if (text.length === 0) continue
-    rendered.push({ role, text: `${rolePrefixOf(role)}${text}` })
+    const toolCalls = role === 'assistant' ? openAiToolCallsText(message?.tool_calls) : ''
+    let body = text
+    if (toolCalls.length > 0) body = body.length > 0 ? `${body}\n${toolCalls}` : toolCalls
+    if (body.length === 0) continue
+    rendered.push({ role, text: `${rolePrefixOf(role, message)}${body}` })
   }
   const full = rendered.map((entry) => entry.text).join('\n\n')
   // 口径是**线上字节**：这一段最终会进 JSON.stringify，转义后的字节才是上游
