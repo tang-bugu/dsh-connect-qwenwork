@@ -129,8 +129,21 @@ export const QWENWORK_STREAM_IDLE_TIMEOUT_MS = 300_000
  */
 const REQUEST_IMAGE_BUDGETS = Object.freeze({
   maxRequestImageBytes: 20_971_520,
-  requestImagePixelBudget: 4_194_304,
+  maxRequestImages: 50,
+  imageOffloadCountQuantum: 10,
+  // 单图上限在宿主里有两个拼写：0.2.2 的 resolved profile 读
+  // `requestImageMaxBytes`，0.2.3 起读 `maxImageBytes`。本插件手工构造
+  // resolved profile、不经过宿主的 resolveProfiles，因此两者都要写明，
+  // 否则 0.3 上会回落到 1 MiB 的宿主缺省值或目录值。
   requestImageMaxBytes: 1_048_576,
+  maxImageBytes: 1_048_576,
+  // 0.3 的 resolveImageRequestBudget 按
+  // floor(maxRequestImageBytes / requestImageBudgetCount / 4) * 3 计算每图
+  // 分摊额度，再与单图上限取 min。除数为 20 时额度只有 786432，会静默把
+  // 单图上限压到 768 KiB；14 是让分摊额度（1,123,473）略高于 1 MiB、
+  // 从而由单图上限决定的最大除数（与参考插件一致）。
+  requestImageBudgetCount: 14,
+  requestImagePixelBudget: 4_194_304,
 })
 
 /**
@@ -589,6 +602,9 @@ export function apply(ctx, config) {
     ctx.effect(() => webServer.register({
       kind: 'exact',
       path: QWENWORK_STATUS_PATH,
+      // 0.2.2-rc.2 起 webServer 路由必须显式声明访问策略；本路由自己做了
+      // 回环校验，不需要宿主再叠加一层面板鉴权。
+      auth: 'anonymous',
       handler: async (req, res) => {
         if (req.method !== 'GET') {
           writeJson(res, 405, { error: 'method not allowed' })
@@ -625,6 +641,7 @@ export function apply(ctx, config) {
     ctx.effect(() => webServer.register({
       kind: 'exact',
       path: QWENWORK_RESTART_PATH,
+      auth: 'anonymous',
       handler: async (req, res) => {
         if (req.method !== 'POST') {
           writeJson(res, 405, { error: 'method not allowed' })
@@ -667,6 +684,7 @@ export function apply(ctx, config) {
     ctx.effect(() => webServer.register({
       kind: 'exact',
       path: QWENWORK_RELOAD_PATH,
+      auth: 'anonymous',
       handler: async (req, res) => {
         if (req.method !== 'POST') {
           writeJson(res, 405, { error: 'method not allowed' })

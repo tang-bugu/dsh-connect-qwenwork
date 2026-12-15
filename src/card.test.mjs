@@ -298,7 +298,7 @@ await test('lib/client.js self-registers through window.__ModuleLoader__', async
   assert.equal(typeof moduleExports.apply, 'function')
 })
 
-await test('apply() registers the card into plugins.row.config', async () => {
+await test('apply() registers the card into the settings.section slot', async () => {
   const { moduleExports } = loadClientModule()
   const registrations = []
   const ctx = {
@@ -320,19 +320,23 @@ await test('apply() registers the card into plugins.row.config', async () => {
   const slots = registrations.filter((item) => typeof item === 'string')
   const entries = registrations.filter((item) => typeof item === 'object')
   assert.ok(slots.length > 0)
-  assert.ok(slots.every((name) => name === 'plugins.row.config'))
+  assert.ok(slots.every((name) => name === 'settings.section'))
   assert.ok(entries.length >= 1, 'at least one card must be registered')
   assert.equal(typeof entries[0].component, 'function')
+  assert.equal(entries[0].options.name, 'settings.section')
+  assert.equal(entries[0].options.id, 'dsh-connect-qwenwork')
+  const injected = entries[0].options.inject()
+  assert.equal(injected.surface, 'settings')
 })
 
-await test('the card registers both namespace spellings', async () => {
+await test('the card registers one stable settings section id with a label', async () => {
   const { moduleExports } = loadClientModule()
-  const keys = []
+  const entries = []
   const ctx = {
     slots: {
       inject: (_slotName, register) => register(),
-      register: (options) => {
-        keys.push(options.key)
+      register: (options, component) => {
+        entries.push(options)
         return () => {}
       },
     },
@@ -340,10 +344,12 @@ await test('the card registers both namespace spellings', async () => {
     configForms: undefined,
   }
   moduleExports.apply(ctx)
-  // Loader 条目 id 可能是 `dsh-connect-qwenwork` 或 `include:dsh-connect-qwenwork`，
-  // 两个候选都要挂，否则命名空间算错时卡片静默消失。
-  assert.ok(keys.includes('dsh-connect-qwenwork'), `expected the bare key, got ${keys.join(',')}`)
-  assert.ok(keys.includes('include:dsh-connect-qwenwork'), `expected the include: key, got ${keys.join(',')}`)
+  // 0.3 的 settings.section 按注册方自己拥有的 id 标识，不再依赖 Host 的
+  // Loader 条目名或 include: 前缀，也不再需要逐个候选 key 挂一遍。
+  assert.equal(entries.length, 1)
+  assert.equal(entries[0].id, 'dsh-connect-qwenwork')
+  assert.equal(typeof entries[0].label, 'function')
+  assert.ok(typeof entries[0].label() === 'string' && entries[0].label().length > 0)
 })
 
 await test('a broken slot registration does not throw out of apply()', async () => {

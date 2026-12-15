@@ -235,8 +235,8 @@ Cordis 树真正读取的列表，手改 `node_modules` 不够。
 
 ## 设置卡片
 
-插件自带一张卡片，注册在设置页的 **Plugins → 本插件** 行里
-（`plugins.row.config` 槽位）。它显示：
+插件自带一张卡片，注册在设置页侧栏的 **千问办公 (QwenWork)** 分区里
+（DSH 0.3 的 `settings.section` 槽位；旧版 `plugins.row.config` 在 0.3 已不再是插件设置页入口）。它显示：
 
 - 是否找到登录态、账号名与套餐、凭证文件在哪；
 - 桥是否就绪、它的回环地址；

@@ -345,9 +345,22 @@ await test('the pi-ai profile carries every field the host reads at request time
       profile.reasoning === undefined || typeof profile.reasoning === 'string',
       'profile.reasoning must be a level id or absent',
     )
-    for (const field of ['maxRequestImageBytes', 'requestImagePixelBudget', 'requestImageMaxBytes']) {
+    for (const field of [
+      'maxRequestImageBytes', 'maxRequestImages', 'imageOffloadCountQuantum',
+      'requestImageBudgetCount', 'requestImagePixelBudget', 'requestImageMaxBytes',
+      // 0.3 起 resolved profile 的单图上限读这个拼写；手工 profile 必须同时写两个。
+      'maxImageBytes',
+    ]) {
       assert.ok(Number.isInteger(profile[field]) && profile[field] > 0, `${field} must be a positive integer`)
     }
+    // 0.3 的 profile 校验：图片预算字段之间还有相互约束。
+    assert.ok(profile.requestImageBudgetCount <= Math.floor(profile.maxRequestImageBytes / 4))
+    assert.ok(profile.imageOffloadCountQuantum <= profile.maxRequestImages)
+    // 0.3 的 resolveImageRequestBudget 取 min(分摊额度, 单图上限)。除数必须让
+    // 分摊额度不低于 1 MiB 单图上限，否则上限会被静默压窄（20 会压到 768 KiB）。
+    const allocated = Math.floor(profile.maxRequestImageBytes / profile.requestImageBudgetCount / 4) * 3
+    assert.ok(allocated >= profile.maxImageBytes, `per-image share ${allocated} must not narrow maxImageBytes`)
+    assert.equal(profile.maxImageBytes, 1_048_576)
   })
 })
 
@@ -365,6 +378,16 @@ await test('apply() registers both the status and the restart route', async () =
     const paths = registered.routes.map((route) => route.path)
     assert.ok(paths.includes(QWENWORK_STATUS_PATH), `missing status route, got ${paths.join(',')}`)
     assert.ok(paths.includes(QWENWORK_RESTART_PATH), `missing restart route, got ${paths.join(',')}`)
+  })
+})
+
+await test('every route declares the anonymous auth policy the 0.3 webServer requires', async () => {
+  await withPlugin({}, async ({ registered }) => {
+    for (const route of registered.routes) {
+      // 0.2.2-rc.2 起 webServer 缺省 auth 为 required；插件自己已做回环/同源
+      // 校验，必须显式声明 anonymous，否则路由注册/访问会被宿主拒绝。
+      assert.equal(route.auth, 'anonymous', `${route.path} must declare auth:anonymous`)
+    }
   })
 })
 
