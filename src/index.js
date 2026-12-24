@@ -298,6 +298,7 @@ export function apply(ctx, config) {
         log,
         resolveInventory: () => state.catalog,
         resolveInventorySync: () => state.catalog,
+        defaultModelId: () => value().defaultModelId,
         // `modelId` 必须透传：上游用会话的 `mode` 字段选模型，丢掉它
         // 等于用户选什么都跑同一个默认档。
         stream: ({ prompt, modelId, signal }) => client.prompt(prompt, { mode: modelId, signal }),
@@ -328,12 +329,18 @@ export function apply(ctx, config) {
    */
   const refreshCatalog = async () => {
     const current = value()
-    if (state.client === undefined) {
-      if (state.catalog.length === 0) state.catalog = [...FALLBACK_MODELS]
+    if (current.enabled === false) {
+      state.catalog = []
       return state.catalog
     }
+    // 关掉静态回落时，连"桥还没起"这条路也不能塞回退列表；顺序反了的话
+    // 首次启动（桥就绪前调用）仍然会看到一份用户明确关掉的静态清单。
     if (current.allowFallbackCatalog === false && state.catalog.length === 0) {
       state.catalog = []
+      return state.catalog
+    }
+    if (state.client === undefined) {
+      if (state.catalog.length === 0) state.catalog = [...FALLBACK_MODELS]
       return state.catalog
     }
     try {
@@ -345,7 +352,9 @@ export function apply(ctx, config) {
       }
     } catch (error) {
       log('catalog refresh fell back to the static list', error)
-      if (state.catalog.length === 0) state.catalog = [...FALLBACK_MODELS]
+      if (current.allowFallbackCatalog !== false && state.catalog.length === 0) {
+        state.catalog = [...FALLBACK_MODELS]
+      }
     }
     return state.catalog
   }
@@ -427,6 +436,8 @@ export function apply(ctx, config) {
 
   /** 每次读模型都现算 baseUrl：桥可能晚于注册就绪，或换过端口。 */
   const buildModels = () => {
+    // 关掉插件 = 目录为空：模型选择器里不再出现 qwenwork，也就不会发请求。
+    if (value().enabled === false) return []
     const baseUrl = state.bridge?.baseUrl ?? 'http://127.0.0.1:0/v1'
     return state.catalog.map((model) => toPiModel(model, baseUrl))
   }
@@ -557,14 +568,16 @@ export function apply(ctx, config) {
      */
     llm.registerModelDiscovery?.(state.settingsNs, async (request) => {
       if (request?.provider !== undefined && request.provider !== QWENWORK_PROVIDER) return []
+      if (value().enabled === false) return []
       try {
         await ensureBridge()
       } catch (error) {
         log('model discovery cannot start the bridge', error)
-        return fallbackDiscovery()
+        return value().allowFallbackCatalog === false ? [] : fallbackDiscovery()
       }
       const catalog = await refreshCatalog().catch(() => state.catalog)
-      return (catalog.length > 0 ? catalog : fallbackDiscovery()).map((model) => ({
+      const fallback = value().allowFallbackCatalog === false ? [] : fallbackDiscovery()
+      return (catalog.length > 0 ? catalog : fallback).map((model) => ({
         id: model.id,
         name: model.name,
         contextWindow: model.contextWindow,
@@ -617,7 +630,9 @@ export function apply(ctx, config) {
           return
         }
         try {
-          writeJson(res, 200, await buildStatusDocument(ctx, state, value, resolveCredential))
+          // `?verify=1` 才会联网验证登录态；卡片默认不传，避免首屏等网络。
+          const verify = new URL(req.url ?? '/', 'http://127.0.0.1').searchParams.get('verify') === '1'
+          writeJson(res, 200, await buildStatusDocument(ctx, state, value, resolveCredential, { verify }))
         } catch (error) {
           writeJson(res, 500, { error: messageOf(error) })
         }

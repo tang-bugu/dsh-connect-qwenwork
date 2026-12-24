@@ -128,6 +128,34 @@ export const IDLE_GRACE_MS = 60
 export const IDLE_TIMEOUT_MS = 14 * 60 * 1000
 
 /**
+ * 异步 `question_response` 控制请求等 ACK 的超时。
+ *
+ * 与千问办公桌面端一致：问卷 ACK 本该很快，10 秒没回就当失败，别让
+ * 一个悬着的回答占住整条轮次锁。
+ */
+export const QUESTION_RESPONSE_TIMEOUT_MS = 10_000
+
+/**
+ * 把桥层给出的回答折成异步 `updatedInput.answers`：键是问题文本，
+ * 值是所选标签（连同自定义输入）以 `, ` 连接——与桌面端 `dse` 一致。
+ */
+export function questionAnswersRecord(questions, answers) {
+  const list = Array.isArray(answers) ? answers : []
+  const out = {}
+  for (const answer of list) {
+    if (answer === null || typeof answer !== 'object') continue
+    const questionId = typeof answer.questionId === 'string' ? answer.questionId : answer.id
+    if (typeof questionId !== 'string') continue
+    const question = (Array.isArray(questions) ? questions : []).find((q) => q?.questionId === questionId)
+    if (question === undefined || typeof question.question !== 'string') continue
+    const values = Array.isArray(answer.values) ? answer.values.filter((v) => typeof v === 'string') : []
+    const text = values.join(', ')
+    if (text.length > 0) out[question.question] = text
+  }
+  return out
+}
+
+/**
  * 上游 WS 一条消息的硬上限：32768 字节。
  *
  * 实测（2026-10-29）：发一条 **33000 字节**的 `new_prompt`，660 ms 后连接被
@@ -860,6 +888,31 @@ export class AcpError extends Error {
 }
 
 /**
+ * 等一个 promise，但可被 `signal` 提前打断。
+ *
+ * 排队等锁时不能让取消一直挂在后面：前一轮可能跑十分钟，用户已经按了
+ * 停止，请求却还占着连接与资源。abort 时直接以 ABORTED 拒绝。
+ */
+function awaitAbortable(promise, signal) {
+  if (signal === undefined || signal === null) return promise
+  if (signal.aborted) return Promise.reject(new AcpError('aborted', 'ABORTED'))
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      cleanup()
+      reject(new AcpError('aborted', 'ABORTED'))
+    }
+    const cleanup = () => {
+      if (typeof signal.removeEventListener === 'function') signal.removeEventListener('abort', onAbort)
+    }
+    if (typeof signal.addEventListener === 'function') signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => { cleanup(); resolve(value) },
+      (error) => { cleanup(); reject(error) },
+    )
+  })
+}
+
+/**
  * 千问办公上游客户端。
  *
  * @param {object} options
@@ -928,9 +981,11 @@ export class QwenWorkAcpClient extends EventEmitter {
     let release
     this.turnChain = new Promise((resolve) => { release = resolve })
     try {
-      await previous.catch(() => {})
-    } catch {
-      // 上一轮的失败与这一轮无关。
+      await awaitAbortable(previous.catch(() => {}), signal)
+    } catch (error) {
+      // 排队期间被取消：释放自己抢占的链尾，让后面的等待者继续。
+      release()
+      throw error instanceof AcpError ? error : new AcpError('aborted', 'ABORTED')
     }
     if (signal?.aborted) {
       release()
@@ -950,7 +1005,11 @@ export class QwenWorkAcpClient extends EventEmitter {
     let release
     this.sessionStartChain = new Promise((resolve) => { release = resolve })
     try {
-      await previous.catch(() => {})
+      try {
+        await awaitAbortable(previous.catch(() => {}), signal)
+      } catch (error) {
+        throw error instanceof AcpError ? error : new AcpError('aborted', 'ABORTED')
+      }
       if (signal?.aborted) throw new AcpError('aborted', 'ABORTED')
       return await run()
     } finally {
@@ -1076,9 +1135,39 @@ export class QwenWorkAcpClient extends EventEmitter {
         const sessionId = params.sessionId
         const update = params.update
         if (typeof sessionId === 'string' && update !== null && typeof update === 'object') {
+          if (update.sessionUpdate === 'question_request' && update.async === true) {
+            this.emitQuestion({
+              sessionId,
+              kind: 'question',
+              async: true,
+              requestId: undefined,
+              toolCallId: update.toolCallId,
+              questions: update.questions,
+              options: [],
+              title: undefined,
+            })
+            return
+          }
           this.emit('update', sessionId, update)
         }
         return
+      }
+      if (method === 'session/request_permission' && payload.id !== undefined) {
+        const requestKind = params?._meta?.requestKind
+        if (requestKind === 'question' || requestKind === 'hitl') {
+          const toolCall = params?.toolCall !== null && typeof params?.toolCall === 'object' ? params.toolCall : {}
+          this.emitQuestion({
+            sessionId: params?.sessionId,
+            kind: requestKind,
+            async: false,
+            requestId: payload.id,
+            toolCallId: toolCall.toolCallId,
+            questions: toolCall?.rawInput?.questions,
+            options: params?.options,
+            title: typeof toolCall.title === 'string' ? toolCall.title : undefined,
+          })
+          return
+        }
       }
       this.emit('control', method, params, type)
       // 上游发来的**请求**（带 id 但没有 result/error）：必须回一个响应，
@@ -1088,6 +1177,90 @@ export class QwenWorkAcpClient extends EventEmitter {
     }
 
     if (payload.id !== undefined) this.answerServerRequest(payload)
+  }
+
+  /**
+   * 发出一个需要用户回答的交互（问题选项或 HITL 确认），并给出一把
+   * 应答钥匙 `respond(decision)`。
+   *
+   * 决策形状：
+   *   - `{ cancel: true }` → 取消（不回答）
+   *   - `{ answers: [{ questionId, values }] }` → question 类回答
+   *   - `{ optionId }` → hitl 类选项回答
+   */
+  emitQuestion(details) {
+    let answered = false
+    const respond = (decision = {}) => {
+      if (answered) return Promise.resolve()
+      answered = true
+      return Promise.resolve(this.respondQuestion(details, decision))
+    }
+    this.emit('question', {
+      type: 'question',
+      sessionId: details.sessionId,
+      kind: details.kind,
+      async: details.async === true,
+      requestId: details.requestId,
+      toolCallId: details.toolCallId,
+      questions: Array.isArray(details.questions) ? details.questions : [],
+      options: Array.isArray(details.options) ? details.options : [],
+      title: details.title,
+      respond,
+    })
+  }
+
+  /** 把用户决策写回上游：同步交互回 JSON-RPC result，异步问卷发控制请求。 */
+  respondQuestion(details, decision) {
+    const cancelled = decision?.cancel === true || decision === 'cancel'
+    if (details.async === true) {
+      const selected = !cancelled && Array.isArray(decision?.answers)
+      const answers = selected
+        ? (decision.answers !== null && typeof decision.answers === 'object' && !Array.isArray(decision.answers)
+            ? decision.answers
+            : questionAnswersRecord(details.questions, decision.answers))
+        : {}
+      const params = selected
+        ? {
+            sessionId: details.sessionId,
+            toolCallId: details.toolCallId,
+            outcome: 'selected',
+            optionId: 'allow',
+            updatedInput: { questions: details.questions, answers },
+          }
+        : {
+            sessionId: details.sessionId,
+            toolCallId: details.toolCallId,
+            outcome: 'cancelled',
+            optionId: 'allow',
+            updatedInput: { questions: [], answers: {} },
+          }
+      return this.request(CONTROL.QUESTION_RESPONSE, params, undefined, QUESTION_RESPONSE_TIMEOUT_MS).then((ack) => {
+        if (ack?.accepted !== true) {
+          throw new AcpError(String(ack?.error ?? 'question_response rejected by upstream'), 'QUESTION_REJECTED')
+        }
+        return ack
+      })
+    }
+
+    const socket = this.socket
+    if (socket === undefined || !socket.isOpen) {
+      throw new AcpError('qwenwork: the socket closed before the question was answered', 'STREAM_CLOSED')
+    }
+    let result
+    if (cancelled) {
+      result = { outcome: { outcome: 'cancelled' } }
+    } else if (details.kind === 'hitl') {
+      result = { outcome: { outcome: 'selected', optionId: String(decision?.optionId ?? '') } }
+    } else {
+      result = {
+        outcome: { outcome: 'selected', optionId: 'submit' },
+        _meta: { answers: Array.isArray(decision?.answers) ? decision.answers : [] },
+      }
+    }
+    socket.sendText(JSON.stringify({
+      type: ENVELOPE.CONTROL,
+      payload: { jsonrpc: '2.0', id: details.requestId, result },
+    }))
   }
 
   /**
@@ -1391,7 +1564,6 @@ export class QwenWorkAcpClient extends EventEmitter {
      *   - 断线：置 closedEarly，必须报错而不是假装成功；
      *   - 超时：IDLE_TIMEOUT_MS 兜底，防止上游干脆不发收尾。
      */
-    let started = false
     let progress = false
     /**
      * "本轮跑过之后"的那条 idle 是否已经到达。
@@ -1404,6 +1576,7 @@ export class QwenWorkAcpClient extends EventEmitter {
     let idleAfterProgress = false
     let closedEarly = false
     let finished = false
+    let timedOut = false
 
     const finish = () => {
       if (finished) return
@@ -1412,21 +1585,40 @@ export class QwenWorkAcpClient extends EventEmitter {
     }
 
     /**
-     * 活动证据**不**要求 `started` 已经为真。
+     * 空闲超时：**每次有活动就重置**。
+     *
+     * 早先这里是一个只在进入循环前 arm 一次的固定截止时间，结果任何持续
+     * 超过 IDLE_TIMEOUT_MS 的长回复都会在中途被无声截断，还照样报
+     * `end_turn`——用户拿到的是残缺答案，却看不出哪里不对。真正的语义是
+     * "上游多久没动静才算卡死"，所以有增量/状态变化就重新计时；到点时
+     * 由 `timedOut` 让调用方收到明确的 TIMEOUT 错误，而不是假装成功。
+     */
+    let idleTimer
+    const armIdleTimer = () => {
+      if (idleTimer !== undefined) clearTimeout(idleTimer)
+      idleTimer = setTimeout(() => {
+        timedOut = true
+        finish()
+      }, IDLE_TIMEOUT_MS)
+      idleTimer.unref?.()
+    }
+
+    /**
+     * 活动证据不要求收到过 `new_prompt` 的响应。
      *
      * 实测里短回复的时间线是 `running` → 正文 → `idle` → **响应**，
-     * 即响应反而是最后到的那一个。若把 `started` 当成记录活动的前提，
-     * 这三条证据会全被丢掉，然后真正的收尾 idle 因为"没见过活动"被忽略，
-     * 本轮到 idle 超时才结束——表现为"卡住"。
+     * 即响应反而是最后到的那一个。若把响应当作记录活动的前提，这三条
+     * 证据会全被丢掉，然后真正的收尾 idle 因为"没见过活动"被忽略，
+     * 本轮到空闲超时才结束——表现为"卡住"。
      *
-     * 唯一的噪声是**遗留 idle**，它由"必须见过活动"这条挡掉，不需要
-     * 再叠一个 `started`。
+     * 唯一的噪声是**遗留 idle**，它由"必须见过活动"这条挡掉。
      */
     const onControl = (method, params) => {
       if (method !== CONTROL.SESSION_STATUS) return
       if (params?.sessionId !== sessionId) return
       if (params.sessionStatus === SESSION_STATUS.RUNNING) {
         progress = true
+        armIdleTimer()
         return
       }
       if (params.sessionStatus !== SESSION_STATUS.IDLE) return
@@ -1443,6 +1635,7 @@ export class QwenWorkAcpClient extends EventEmitter {
       // 只记"本轮真的产出过内容"，**不**在这里结束：增量可以有很多条，
       // 在第一条就 finish 会把回复截断成第一个字。
       progress = true
+      armIdleTimer()
     }
     const onClosed = () => {
       // 先置标志再关队列：queue.end() 会同步唤醒等待者。
@@ -1453,6 +1646,7 @@ export class QwenWorkAcpClient extends EventEmitter {
     this.on('control', onControl)
     this.on('update', onUpdate)
     this.on('closed', onClosed)
+    armIdleTimer()
 
     let failure
     try {
@@ -1488,25 +1682,29 @@ export class QwenWorkAcpClient extends EventEmitter {
         PROMPT_TIMEOUT_MS,
       ).then(
         () => {
-          started = true
           if (idleAfterProgress) finish()
           return { ok: true }
         },
         (error) => {
-          started = true
           finish()
           return { ok: false, error }
         },
       )
 
-      const idleTimer = setTimeout(finish, IDLE_TIMEOUT_MS)
-      idleTimer.unref?.()
       try {
         for await (const event of queue.iterate()) yield event
       } finally {
         clearTimeout(idleTimer)
       }
 
+      if (timedOut) {
+        // new_prompt 的响应可能还在路上；别让一个被放弃的轮次挂住生成器。
+        settled.catch(() => {})
+        throw new AcpError(
+          `qwenwork: no upstream activity for ${IDLE_TIMEOUT_MS} ms; the turn was abandoned`,
+          'TIMEOUT',
+        )
+      }
       const outcome = await settled
       if (!outcome.ok) {
         throw outcome.error instanceof Error
@@ -1517,6 +1715,7 @@ export class QwenWorkAcpClient extends EventEmitter {
       failure = error
       finish()
     } finally {
+      clearTimeout(idleTimer)
       this.off('control', onControl)
       this.off('update', onUpdate)
       this.off('closed', onClosed)

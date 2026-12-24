@@ -265,6 +265,7 @@ const MODEL_OWNER = 'qwenwork'
  *
  * @param {object} options
  * @param {() => object} options.resolveInventory 返回当前模型目录（`{id,name,...}[]`）
+ * @param {() => string} [options.defaultModelId] 配置里的默认模型 id（空串表示用目录第一项）
  * @param {(options: object) => AsyncIterable<object>} options.stream 上游流（通常是 `acp.prompt`）
  * @param {(message: string, error?: unknown) => void} [options.log]
  * @returns {Promise<{baseUrl: string, token: string, close: () => Promise<void>, port: number}>}
@@ -743,6 +744,9 @@ function openAiUsage(usage) {
 }
 
 function defaultModelId(context) {
+  // 用户在设置里指定的默认档优先；空串才回落到目录第一项。
+  const configured = typeof context.defaultModelId === 'function' ? context.defaultModelId() : context.defaultModelId
+  if (typeof configured === 'string' && configured.trim().length > 0) return configured.trim()
   const inventory = context.resolveInventorySync?.()
   return inventory?.[0]?.id ?? FALLBACK_MODELS[0].id
 }
